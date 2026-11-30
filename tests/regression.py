@@ -137,11 +137,31 @@ class DeploymentInstallerTests(unittest.TestCase):
         self.assertNotRegex(source, r'"\$binary" (init|configure)')
         self.assertNotIn('cargo build', source)
         self.assertNotIn('/root/vless-rust_link.txt', source)
+        for path in ("systemd/journald-vless-rust.conf", "systemd/vless-rust-journal-retention.service", "systemd/vless-rust-journal-retention.timer"):
+            self.assertIn(path, source)
         workflow = (ROOT / ".github/workflows/rust-core-release.yml").read_text(encoding="utf-8")
-        for text in ("arch: x86_64", "arch: aarch64", "cargo build --locked --release", "vless-rust-deploy.tar.gz", "systemd/vless-rust@.service", "prefer-ipv4.sh"):
+        for text in ("arch: x86_64", "arch: aarch64", "cargo build --locked --release", "vless-rust-deploy.tar.gz", "systemd/vless-rust@.service", "systemd/journald-vless-rust.conf", "vless-rust-journal-retention.timer", "prefer-ipv4.sh"):
             self.assertIn(text, workflow)
         self.assertIn("prefer-ipv4.sh", source)
         self.assertIn('nodes/%i/config.json', (ROOT / "rust-core/systemd/vless-rust@.service").read_text())
+
+    def test_node_logs_share_persistent_rolling_retention(self):
+        legacy = (ROOT / "rust-core/systemd/vless-rust.service").read_text()
+        template = (ROOT / "rust-core/systemd/vless-rust@.service").read_text()
+        retention = (ROOT / "rust-core/systemd/journald-vless-rust.conf").read_text()
+        timer = (ROOT / "rust-core/systemd/vless-rust-journal-retention.timer").read_text()
+        service = (ROOT / "rust-core/systemd/vless-rust-journal-retention.service").read_text()
+        installer = (ROOT / "rust-core/install.sh").read_text()
+        self.assertIn("LogNamespace=vless-rust", legacy)
+        self.assertIn("LogNamespace=vless-rust", template)
+        self.assertIn("Storage=persistent", retention)
+        self.assertIn("MaxRetentionSec=25h", retention)
+        self.assertIn("MaxFileSec=1h", retention)
+        self.assertIn("OnCalendar=hourly", timer)
+        self.assertIn("Persistent=true", timer)
+        self.assertIn("--rotate --vacuum-time=25h", service)
+        self.assertIn("systemctl enable --now vless-rust-journal-retention.timer", installer)
+        self.assertIn("journalctl --namespace=vless-rust", MANAGER.read_text(encoding="utf-8"))
 
     def test_all_install_scripts_parse(self):
         for path in (INSTALLER, ROOT / "rust-core/install.sh", MANAGER, IPV4_HELPER):

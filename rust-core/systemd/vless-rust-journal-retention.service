@@ -1,0 +1,12 @@
+# Managed by the vless-rust installer.
+[Unit]
+Description=Rotate and vacuum VLESS Rust node journal
+
+[Service]
+Type=oneshot
+ExecStart=journalctl --namespace=vless-rust --rotate --vacuum-time=25h --no-pager
+StandardOutput=null
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

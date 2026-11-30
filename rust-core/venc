@@ -390,7 +390,7 @@ manage_service() {
     local action=$1
     select_node || return 0
     case "$action" in
-        logs) journalctl -u "$(node_service "$SELECTED")" -n 100 --no-pager ;;
+        logs) journalctl --namespace=vless-rust -u "$(node_service "$SELECTED")" -n 100 --no-pager ;;
         status) systemctl status "$(node_service "$SELECTED")" --no-pager ;;
         *) systemctl "$action" "$(node_service "$SELECTED")" ;;
     esac

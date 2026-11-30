@@ -33,7 +33,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet, time::timeout};
 use uuid::Uuid;
@@ -492,22 +492,28 @@ async fn serve(config: Config) -> Result<()> {
                 let server = server.clone(); let config = config.clone(); let reality = reality.clone(); let handshakes = handshakes.clone(); let outbounds = outbounds.clone();
                 let errors = errors.clone(); let resumes = resumes.clone(); let retries = retries.clone();
                 let id = total.fetch_add(1, Ordering::Relaxed) + 1;
+                let connection_started = Instant::now();
                 tasks.spawn(async move {
                     let _client = client_permit;
+                    let mut destination = None;
                     let result: Result<()> = async {
-                        forward::configure_tcp(&socket, &config.limits).context("configure inbound TCP")?;
+                        forward::configure_tcp(&socket, &config.limits)
+                            .context("transport/internet/tcp: failed to configure inbound connection")?;
                         let request = timeout(Duration::from_secs(config.limits.handshake_timeout_secs), async {
                             let permit = handshakes.acquire_owned().await?;
                             let (mut reader, mut writer, resumed) = if let Some(reality) = reality {
-                                let Some(socket) = reality.accept(socket).await? else { return Ok(None); };
+                                let Some(socket) = reality.accept(socket).await.context("transport/internet/reality: processed invalid connection")? else { return Ok(None); };
                                 if config.log_connections {
                                     eprintln!("connection={id} reality_tls_group={:?}", socket.get_ref().1.negotiated_key_exchange_group().map(|g| g.name()));
                                 }
-                                server.handshake(socket).await.context("encryption handshake")?
+                                server.handshake(socket).await.context("proxy/vless/encryption: failed to process request handshake")?
                             } else {
-                                server.handshake(socket).await.context("encryption handshake")?
+                                server.handshake(socket).await.context("proxy/vless/encryption: failed to process request handshake")?
                             };
-                            let req = forward::request(&mut reader, &config).await.context("VLESS request")?;
+                            let req = forward::request(&mut reader, &config)
+                                .await
+                                .context("proxy/vless/encoding: failed to decode request")
+                                .context("proxy/vless/inbound: invalid request")?;
                             let vision_state = if config.vision {
                                 let vision = vision::SharedState::new();
                                 reader.enable_vision(req.user_id, vision.clone())?;
@@ -518,31 +524,42 @@ async fn serve(config: Config) -> Result<()> {
                             };
                             drop(permit);
                             Ok::<_, anyhow::Error>(Some(((reader, writer, resumed, vision_state), req)))
-                        }).await.context("handshake timeout")??;
+                        }).await.context("proxy/vless/inbound: handshake timeout")??;
                         let Some(((reader, writer, resumed, vision_state), req)) = request else { return Ok(()); };
                         if resumed { resumes.fetch_add(1, Ordering::Relaxed); }
                         if config.log_connections { eprintln!("connection={id} peer={peer} handshake={} cipher={:?}", if resumed { "0rtt" } else { "1rtt" }, reader.algorithm()); }
                         let activity = forward::Activity::new();
                         let result = if req.command == 3 {
-                            mux::serve(reader, writer, &config.limits, activity, outbounds).await
+                            mux::serve(reader, writer, &config.limits, activity, outbounds)
+                                .await
+                                .context("common/mux: failed to handle mux client connection")
                         } else {
-                            let _outbound = outbounds.try_acquire_owned().context("outbound connection limit")?;
                             let target = req.target.context("missing destination")?;
+                            destination = Some(target.to_string());
+                            let _outbound = outbounds
+                                .try_acquire_owned()
+                                .context("proxy/vless/inbound: outbound connection limit")?;
                             if req.command == 1 { forward::tcp(reader, writer, target, &config.limits, activity).await }
                             else { forward::udp(reader, writer, target, &config.limits, activity).await }
                         };
+                        result?;
                         if config.log_connections && let Some(vision) = vision_state {
                             eprintln!("connection={id} vision_direct_transitions={} vision_direct_uplink={} vision_direct_downlink={}", vision.direct_transitions(), vision.direct_uplink(), vision.direct_downlink());
                         }
-                        result
+                        Ok(())
                     }.await;
                     if let Err(error) = result {
                         if handshake::is_retry_required(&error) {
                             retries.fetch_add(1, Ordering::Relaxed);
-                            eprintln!("connection={id} peer={peer} event=0rtt_retry reason={error:#}");
+                            eprintln!("connection={id} peer={peer} event=0rtt_retry reason=proxy/vless/encryption: {error:#}");
                         } else {
                             errors.fetch_add(1, Ordering::Relaxed);
-                            eprintln!("connection={id} peer={peer} error={error:#}");
+                            let duration_ms = connection_started.elapsed().as_millis();
+                            if config.log_connections {
+                                eprintln!("connection={id} peer={peer} destination={} duration_ms={duration_ms} error={}", destination.as_deref().unwrap_or("mux"), xray_error_chain(&error));
+                            } else {
+                                eprintln!("connection={id} peer={peer} duration_ms={duration_ms} error={}", xray_error_chain(&error));
+                            }
                         }
                     }
                 });
@@ -561,6 +578,15 @@ async fn serve(config: Config) -> Result<()> {
         while tasks.join_next().await.is_some() {}
     }
     Ok(())
+}
+
+fn xray_error_chain(error: &anyhow::Error) -> String {
+    let chain = error
+        .chain()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(" > ");
+    format!("connection ends > {chain}")
 }
 
 fn main() -> Result<()> {

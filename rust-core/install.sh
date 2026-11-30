@@ -4,12 +4,16 @@ set -Eeuo pipefail
 umask 077
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG='' BINARY='' SNAPSHOT='' COMMITTED=false
+RETENTION_TOUCHED=false TIMER_WAS_ENABLED=false TIMER_WAS_ACTIVE=false
 CORE=/usr/local/bin/vless-rust
 IPV4_HELPER=/usr/local/bin/prefer-ipv4
 CONF=/usr/local/etc/vless-rust/config.json
 MANAGER=/usr/local/bin/venc
 UNIT=/etc/systemd/system/vless-rust.service
 TEMPLATE=/etc/systemd/system/vless-rust@.service
+JOURNAL_CONF=/etc/systemd/journald@vless-rust.conf
+RETENTION_SERVICE=/etc/systemd/system/vless-rust-journal-retention.service
+RETENTION_TIMER=/etc/systemd/system/vless-rust-journal-retention.timer
 ACTIVE=()
 STAGED=()
 usage() { printf 'Usage: sudo bash rust-core/install.sh [--binary FILE] [--config FILE]\nNo node is created by default. --config explicitly imports a legacy single node.\n'; }
@@ -26,18 +30,27 @@ done
 [[ "$(uname -s)" == Linux ]] || { printf 'Linux with systemd is required.\n' >&2; exit 1; }
 [[ "$(id -u)" == 0 ]] || { printf 'Run with sudo or root.\n' >&2; exit 1; }
 command -v systemctl >/dev/null
-for path in /usr/local/bin /usr/local/etc /usr/local/etc/vless-rust /usr/local/etc/vless-rust/nodes /etc/systemd/system; do
+command -v journalctl >/dev/null || { printf 'journalctl is required for managed node log retention.\n' >&2; exit 1; }
+systemd_version=$(systemctl --version | sed -n '1s/^systemd \([0-9][0-9]*\).*/\1/p')
+[[ "$systemd_version" =~ ^[0-9]+$ ]] && ((systemd_version >= 245)) || { printf 'systemd 245 or newer is required for isolated node logs.\n' >&2; exit 1; }
+for path in /usr/local/bin /usr/local/etc /usr/local/etc/vless-rust /usr/local/etc/vless-rust/nodes /etc/systemd /etc/systemd/system; do
     [[ ! -L "$path" && ( ! -e "$path" || -d "$path" ) ]] || { printf 'Invalid install directory: %s\n' "$path" >&2; exit 1; }
 done
-for path in "$CORE" "$IPV4_HELPER" "$CONF" "$UNIT" "$TEMPLATE" "$MANAGER"; do
+for path in "$CORE" "$IPV4_HELPER" "$CONF" "$UNIT" "$TEMPLATE" "$MANAGER" "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER"; do
     [[ ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] || { printf 'Invalid install target: %s\n' "$path" >&2; exit 1; }
+done
+for path in "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER"; do
+    if [[ -f "$path" ]] && ! grep -Fq '# Managed by the vless-rust installer.' "$path"; then
+        printf 'Refusing to replace an unmanaged retention file: %s\n' "$path" >&2
+        exit 1
+    fi
 done
 if [[ -z "$BINARY" ]]; then
     command -v cargo >/dev/null || { printf 'Rust/Cargo are required for local builds.\n' >&2; exit 1; }
     cargo build --manifest-path "$ROOT/Cargo.toml" --locked --release
     BINARY="$ROOT/target/release/vless-rust"
 fi
-[[ -x "$BINARY" && "$("$BINARY" version)" == 'vless-rust 0.3.3 reference Xray-core v26.11.9' ]] || { printf 'Expected vless-rust 0.3.3, reference Xray-core v26.11.9.\n' >&2; exit 1; }
+[[ -x "$BINARY" && "$("$BINARY" version)" == 'vless-rust 0.3.4 reference Xray-core v26.11.9' ]] || { printf 'Expected vless-rust 0.3.4, reference Xray-core v26.11.9.\n' >&2; exit 1; }
 if ! getent group vless-rust >/dev/null; then groupadd --system vless-rust; fi
 if ! id vless-rust >/dev/null 2>&1; then useradd --system --gid vless-rust --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin vless-rust; fi
 install -d -m 0750 -o root -g vless-rust /usr/local/etc/vless-rust /usr/local/etc/vless-rust/nodes
@@ -53,7 +66,7 @@ fi
 for config in "$CONF" /usr/local/etc/vless-rust/nodes/node-*/config.json; do
     [[ ! -f "$config" ]] || "$BINARY" check --config "$config"
 done
-for unit in vless-rust.service vless-rust@.service; do
+for unit in vless-rust.service vless-rust@.service vless-rust-journal-retention.service vless-rust-journal-retention.timer; do
     path=/etc/systemd/system/$unit
     if [[ ! -f "$path" ]]; then
         for vendor in "/usr/lib/systemd/system/$unit" "/lib/systemd/system/$unit" "/etc/systemd/system/$unit.d"; do
@@ -61,6 +74,8 @@ for unit in vless-rust.service vless-rust@.service; do
         done
     fi
 done
+systemctl is-enabled --quiet vless-rust-journal-retention.timer && TIMER_WAS_ENABLED=true || true
+systemctl is-active --quiet vless-rust-journal-retention.timer && TIMER_WAS_ACTIVE=true || true
 # Record running nodes; do not start stopped nodes or enable unused templates.
 units=$(systemctl list-units --all --plain --no-legend 'vless-rust.service' 'vless-rust@*.service')
 while read -r unit _; do
@@ -73,13 +88,17 @@ while read -r unit _; do
     esac
 done <<< "$units"
 SNAPSHOT=$(mktemp -d /tmp/vless-rust-rollback.XXXXXX)
-PATHS=("$CORE" "$IPV4_HELPER" "$CONF" "$UNIT" "$TEMPLATE" "$MANAGER")
+PATHS=("$CORE" "$IPV4_HELPER" "$CONF" "$UNIT" "$TEMPLATE" "$MANAGER" "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER")
 for i in "${!PATHS[@]}"; do [[ ! -f "${PATHS[i]}" ]] || cp -p -- "${PATHS[i]}" "$SNAPSHOT/$i"; done
 cleanup() {
     local rc=$? i temporary failed=false
     trap - EXIT
     if ((rc != 0)) && [[ "$COMMITTED" == true ]]; then
         printf 'Install failed; restoring previous files and running nodes.\n' >&2
+        if [[ "$RETENTION_TOUCHED" == true ]]; then
+            [[ "$TIMER_WAS_ACTIVE" == true ]] || systemctl stop vless-rust-journal-retention.timer || true
+            [[ "$TIMER_WAS_ENABLED" == true ]] || systemctl disable vless-rust-journal-retention.timer || true
+        fi
         for unit in "${ACTIVE[@]}"; do systemctl stop "$unit" || failed=true; done
         if [[ "$failed" == true ]]; then printf 'Could not stop nodes. Recovery snapshot: %s\n' "$SNAPSHOT" >&2; exit "$rc"; fi
         for i in "${!PATHS[@]}"; do
@@ -90,6 +109,7 @@ cleanup() {
             else rm -f -- "$path" || failed=true; fi
         done
         systemctl daemon-reload || failed=true
+        systemctl try-restart systemd-journald@vless-rust.service || failed=true
         for unit in "${ACTIVE[@]}"; do systemctl reset-failed "$unit" || true; systemctl start "$unit" || failed=true; done
         if [[ "$failed" == true ]]; then printf 'Recovery incomplete. Snapshot: %s\n' "$SNAPSHOT" >&2; exit "$rc"; fi
     fi
@@ -113,13 +133,21 @@ stage_file "$ROOT/prefer-ipv4.sh" "$IPV4_HELPER" 0755 root
 stage_file "$ROOT/venc" "$MANAGER" 0755 root
 stage_file "$ROOT/systemd/vless-rust.service" "$UNIT" 0644 root
 stage_file "$ROOT/systemd/vless-rust@.service" "$TEMPLATE" 0644 root
+RETENTION_TOUCHED=true
+stage_file "$ROOT/systemd/journald-vless-rust.conf" "$JOURNAL_CONF" 0644 root
+stage_file "$ROOT/systemd/vless-rust-journal-retention.service" "$RETENTION_SERVICE" 0644 root
+stage_file "$ROOT/systemd/vless-rust-journal-retention.timer" "$RETENTION_TIMER" 0644 root
 if [[ -n "$CONFIG" && ! -f "$CONF" ]]; then stage_file "$CONFIG" "$CONF" 0640 vless-rust; fi
 systemctl daemon-reload
+for unit in "${ACTIVE[@]}"; do systemctl stop "$unit"; done
+systemctl try-restart systemd-journald@vless-rust.service
+systemctl enable --now vless-rust-journal-retention.timer
+systemctl start vless-rust-journal-retention.service
 for unit in "${ACTIVE[@]}"; do
     systemctl reset-failed "$unit"
-    systemctl restart "$unit"
+    systemctl start "$unit"
     pid=$(systemctl show --property=MainPID --value "$unit")
     sleep 3
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] && systemctl is-active --quiet "$unit" && [[ "$pid" == "$(systemctl show --property=MainPID --value "$unit")" ]] || { printf 'Node %s did not stay running.\n' "$unit" >&2; exit 1; }
 done
-printf 'Installed vless-rust 0.3.3, venc and prefer-ipv4. Existing node configurations/enablement retained.\nRun sudo venc to create or manage nodes.\n'
+printf 'Installed vless-rust 0.3.4, venc and prefer-ipv4. Node journals are isolated and automatically retained for about 24 hours.\nRun sudo venc to create or manage nodes.\n'

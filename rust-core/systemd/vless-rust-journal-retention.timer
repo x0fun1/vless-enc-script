@@ -1,0 +1,12 @@
+# Managed by the vless-rust installer.
+[Unit]
+Description=Hourly VLESS Rust node journal retention
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=5m
+Unit=vless-rust-journal-retention.service
+
+[Install]
+WantedBy=timers.target

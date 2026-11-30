@@ -5,6 +5,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use socket2::{SockRef, TcpKeepalive};
 use std::{
+    fmt,
     future::Future,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -26,6 +27,16 @@ use zeroize::Zeroizing;
 pub struct Target {
     pub host: String,
     pub port: u16,
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.host.parse::<Ipv6Addr>().is_ok() {
+            write!(formatter, "[{}]:{}", self.host, self.port)
+        } else {
+            write!(formatter, "{}:{}", self.host, self.port)
+        }
+    }
 }
 
 pub struct Request {
@@ -95,26 +106,42 @@ fn parse_addons(bytes: &[u8]) -> Result<String> {
 }
 
 pub async fn read_target(reader: &mut Reader) -> Result<Target> {
-    let port = reader.u16().await?;
-    let host = match reader.byte().await? {
+    let port = reader.u16().await.context("failed to read request port")?;
+    let address_type = reader
+        .byte()
+        .await
+        .context("failed to read request address type")?;
+    let host = match address_type {
         1 => {
             let mut b = [0; 4];
-            reader.read_exact(&mut b).await?;
+            reader
+                .read_exact(&mut b)
+                .await
+                .context("failed to read request IPv4 address")?;
             Ipv4Addr::from(b).to_string()
         }
         2 => {
-            let n = reader.byte().await? as usize;
+            let n = reader
+                .byte()
+                .await
+                .context("failed to read request domain length")? as usize;
             ensure!(n != 0, "empty destination domain");
             let mut b = vec![0; n];
-            reader.read_exact(&mut b).await?;
+            reader
+                .read_exact(&mut b)
+                .await
+                .context("failed to read request domain")?;
             String::from_utf8(b).context("invalid destination domain")?
         }
         3 => {
             let mut b = [0; 16];
-            reader.read_exact(&mut b).await?;
+            reader
+                .read_exact(&mut b)
+                .await
+                .context("failed to read request IPv6 address")?;
             Ipv6Addr::from(b).to_string()
         }
-        _ => bail!("invalid destination address type"),
+        _ => bail!("invalid request address type"),
     };
     ensure!(
         port != 0 && !host.as_bytes().contains(&0),
@@ -124,20 +151,39 @@ pub async fn read_target(reader: &mut Reader) -> Result<Target> {
 }
 
 pub async fn request(reader: &mut Reader, config: &Config) -> Result<Request> {
-    ensure!(reader.byte().await? == 0, "unsupported VLESS version");
+    ensure!(
+        reader
+            .byte()
+            .await
+            .context("failed to read request version")?
+            == 0,
+        "invalid request version"
+    );
     let mut uuid = [0; 16];
-    reader.read_exact(&mut uuid).await?;
+    reader
+        .read_exact(&mut uuid)
+        .await
+        .context("failed to read request user id")?;
     let user_id = config
         .users
         .iter()
         .find(|id| bool::from(uuid.ct_eq(id.as_bytes())))
         .map(|id| *id.as_bytes())
-        .context("invalid VLESS user")?;
-    let addons_len = reader.byte().await? as usize;
+        .context("invalid request user id (invalid VLESS user)")?;
+    let addons_len = reader
+        .byte()
+        .await
+        .context("failed to read request header addons length")? as usize;
     let mut addons = vec![0; addons_len];
-    reader.read_exact(&mut addons).await?;
-    let flow = parse_addons(&addons).context("decode VLESS addons")?;
-    let command = reader.byte().await?;
+    reader
+        .read_exact(&mut addons)
+        .await
+        .context("failed to read request header addons")?;
+    let flow = parse_addons(&addons).context("failed to decode request header addons")?;
+    let command = reader
+        .byte()
+        .await
+        .context("failed to read request command")?;
     ensure!((1..=3).contains(&command), "unsupported VLESS command");
     if config.vision {
         ensure!(
@@ -151,7 +197,11 @@ pub async fn request(reader: &mut Reader, config: &Config) -> Result<Request> {
     let target = if command == 3 {
         None
     } else {
-        Some(read_target(reader).await?)
+        Some(
+            read_target(reader)
+                .await
+                .context("failed to read request address")?,
+        )
     };
     Ok(Request {
         command,
@@ -189,7 +239,7 @@ pub async fn resolve(target: &Target, limits: &Limits) -> Result<Vec<SocketAddr>
     )
     .await
     .context("DNS lookup timeout")?
-    .context("DNS lookup failed")?;
+    .with_context(|| format!("failed to get IP address for domain {}", target.host))?;
     let mut addresses = addresses.take(64).peekable();
     ensure!(addresses.peek().is_some(), "DNS returned no addresses");
     let addresses: Vec<_> = addresses
@@ -229,7 +279,9 @@ async fn staggered_connect<T>(
 }
 
 pub async fn connect_tcp(target: &Target, limits: &Limits) -> Result<TcpStream> {
-    let addresses = resolve(target, limits).await?;
+    let addresses = resolve(target, limits)
+        .await
+        .with_context(|| format!("proxy/freedom: failed to open connection to tcp:{target}"))?;
     let prefer_ipv4 = addresses[0].is_ipv4();
     let (primary, fallback): (Vec<_>, Vec<_>) = addresses
         .into_iter()
@@ -246,7 +298,8 @@ pub async fn connect_tcp(target: &Target, limits: &Limits) -> Result<TcpStream> 
     })
     .await
     .context("TCP connect timeout")?
-    .context("TCP connect failed")?;
+    .context("TCP connect failed")
+    .with_context(|| format!("proxy/freedom: failed to open connection to tcp:{target}"))?;
     configure_tcp(&socket, limits).context("configure destination TCP")?;
     Ok(socket)
 }
@@ -307,58 +360,64 @@ pub async fn tcp(
     limits: &Limits,
     activity: Arc<Activity>,
 ) -> Result<()> {
-    let socket = connect_tcp(&target, limits)
-        .await
-        .with_context(|| format!("connect destination {}:{}", target.host, target.port))?;
+    let socket = connect_tcp(&target, limits).await?;
     writer
         .write_response_header()
         .await
-        .context("write client response header")?;
+        .context("proxy/vless/inbound: failed to encode response header")?;
     let (mut read, mut write) = socket.into_split();
     let up = async {
-        let mut buffer = Zeroizing::new(vec![0; RECORD_PAYLOAD]);
-        loop {
-            let n = reader
-                .read_some(&mut buffer)
-                .await
-                .context("read from client")?;
-            if n == 0 {
-                write
-                    .shutdown()
+        let result: Result<()> = async {
+            let mut buffer = Zeroizing::new(vec![0; RECORD_PAYLOAD]);
+            loop {
+                let n = reader
+                    .read_some(&mut buffer)
                     .await
-                    .context("half-close destination write")?;
-                return Ok::<_, anyhow::Error>(());
+                    .context("read from client")?;
+                if n == 0 {
+                    write
+                        .shutdown()
+                        .await
+                        .context("half-close destination write")?;
+                    return Ok(());
+                }
+                write
+                    .write_all(&buffer[..n])
+                    .await
+                    .context("write to destination")?;
+                activity.touch();
             }
-            write
-                .write_all(&buffer[..n])
-                .await
-                .context("write to destination")?;
-            activity.touch();
         }
+        .await;
+        result.context("proxy/freedom: failed to process request")
     };
     let down = async {
-        let mut buffer = Zeroizing::new(vec![0; RECORD_PAYLOAD]);
-        loop {
-            let n = read
-                .read(&mut buffer)
-                .await
-                .context("read from destination")?;
-            if n == 0 {
-                writer.shutdown().await.context("half-close client write")?;
-                return Ok::<_, anyhow::Error>(());
-            }
-            writer
-                .write_all(&buffer[..n])
-                .await
-                .context("write to client")?;
-            activity.touch();
-            // Grow only for sustained bulk traffic; idle and small streams
-            // retain the initial 8 KiB buffer. At most four records per write.
-            if n == buffer.len() && buffer.len() < 4 * RECORD_PAYLOAD {
-                let capacity = buffer.len() * 2;
-                buffer.resize(capacity, 0);
+        let result: Result<()> = async {
+            let mut buffer = Zeroizing::new(vec![0; RECORD_PAYLOAD]);
+            loop {
+                let n = read
+                    .read(&mut buffer)
+                    .await
+                    .context("read from destination")?;
+                if n == 0 {
+                    writer.shutdown().await.context("half-close client write")?;
+                    return Ok(());
+                }
+                writer
+                    .write_all(&buffer[..n])
+                    .await
+                    .context("write to client")?;
+                activity.touch();
+                // Grow only for sustained bulk traffic; idle and small streams
+                // retain the initial 8 KiB buffer. At most four records per write.
+                if n == buffer.len() && buffer.len() < 4 * RECORD_PAYLOAD {
+                    let capacity = buffer.len() * 2;
+                    buffer.resize(capacity, 0);
+                }
             }
         }
+        .await;
+        result.context("proxy/freedom: failed to process response")
     };
     tokio::pin!(up, down);
     let grace = limits.half_close_timeout_secs;
@@ -377,44 +436,79 @@ pub async fn udp(
     limits: &Limits,
     activity: Arc<Activity>,
 ) -> Result<()> {
-    let address = resolve(&target, limits).await?[0];
+    let address = resolve(&target, limits)
+        .await
+        .with_context(|| format!("proxy/freedom: failed to open connection to udp:{target}"))?[0];
     let socket = UdpSocket::bind(if address.is_ipv4() {
         "0.0.0.0:0"
     } else {
         "[::]:0"
     })
-    .await?;
-    socket.connect(address).await?;
-    writer.write_response_header().await?;
+    .await
+    .context("proxy/freedom: failed to bind outbound UDP socket")?;
+    socket
+        .connect(address)
+        .await
+        .context("proxy/freedom: failed to open UDP connection")?;
+    writer
+        .write_response_header()
+        .await
+        .context("proxy/vless/inbound: failed to encode response header")?;
     let up = async {
-        let mut buffer = Zeroizing::new(Vec::new());
-        loop {
-            let mut first = [0];
-            if reader.read_some(&mut first).await? == 0 {
-                return Ok::<_, anyhow::Error>(());
+        let result: Result<()> = async {
+            let mut buffer = Zeroizing::new(Vec::new());
+            loop {
+                let mut first = [0];
+                if reader
+                    .read_some(&mut first)
+                    .await
+                    .context("read from client")?
+                    == 0
+                {
+                    return Ok(());
+                }
+                let second = reader.byte().await.context("read UDP length")?;
+                let n = u16::from_be_bytes([first[0], second]) as usize;
+                ensure!(n <= 65507, "UDP datagram too large");
+                buffer.resize(n, 0);
+                reader
+                    .read_exact(&mut buffer)
+                    .await
+                    .context("read UDP datagram")?;
+                socket
+                    .send(&buffer)
+                    .await
+                    .context("send UDP datagram to destination")?;
+                activity.touch();
             }
-            let second = reader.byte().await?;
-            let n = u16::from_be_bytes([first[0], second]) as usize;
-            ensure!(n <= 65507, "UDP datagram too large");
-            buffer.resize(n, 0);
-            reader.read_exact(&mut buffer).await?;
-            socket.send(&buffer).await?;
-            activity.touch();
         }
+        .await;
+        result.context("proxy/freedom: failed to process request")
     };
     let down = async {
-        let mut buffer = Zeroizing::new(vec![0; 65536]);
-        loop {
-            let n = socket.recv(&mut buffer).await?;
-            if n == 0 {
-                continue;
+        let result: Result<()> = async {
+            let mut buffer = Zeroizing::new(vec![0; 65536]);
+            loop {
+                let n = socket
+                    .recv(&mut buffer)
+                    .await
+                    .context("read UDP datagram from destination")?;
+                if n == 0 {
+                    continue;
+                }
+                writer
+                    .write_all(&(n as u16).to_be_bytes())
+                    .await
+                    .context("write UDP response length to client")?;
+                writer
+                    .write_all(&buffer[..n])
+                    .await
+                    .context("write UDP response to client")?;
+                activity.touch();
             }
-            writer.write_all(&(n as u16).to_be_bytes()).await?;
-            writer.write_all(&buffer[..n]).await?;
-            activity.touch();
         }
-        #[allow(unreachable_code)]
-        Ok::<_, anyhow::Error>(())
+        .await;
+        result.context("proxy/freedom: failed to process response")
     };
     tokio::select! { r = up => r, r = down => r, r = activity.idle(limits.idle_timeout_secs) => r }
 }

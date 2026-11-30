@@ -170,16 +170,25 @@ async fn tcp_stream(
     let (mut read, mut write) = socket.into_split();
     let up = async {
         while let Some(data) = incoming.recv().await {
-            write.write_all(&data.payload).await?;
+            write
+                .write_all(&data.payload)
+                .await
+                .context("write request data to destination")?;
             activity.touch();
         }
-        write.shutdown().await?;
+        write
+            .shutdown()
+            .await
+            .context("half-close destination write")?;
         Ok::<_, anyhow::Error>(())
     };
     let down = async {
         let mut buffer = Zeroizing::new(vec![0; RECORD_PAYLOAD]);
         loop {
-            let n = read.read(&mut buffer).await?;
+            let n = read
+                .read(&mut buffer)
+                .await
+                .context("read response data from destination")?;
             if n == 0 {
                 return Ok::<_, anyhow::Error>(());
             }
@@ -191,8 +200,14 @@ async fn tcp_stream(
     };
     tokio::pin!(up, down);
     tokio::select! {
-        r = &mut up => { r?; timeout(Duration::from_secs(limits.half_close_timeout_secs), &mut down).await.context("Mux half-close timeout")??; },
-        r = &mut down => { r?; },
+        r = &mut up => {
+            r.context("proxy/freedom: failed to process request")?;
+            timeout(Duration::from_secs(limits.half_close_timeout_secs), &mut down)
+                .await
+                .context("Mux half-close timeout")?
+                .context("proxy/freedom: failed to process response")?;
+        },
+        r = &mut down => r.context("proxy/freedom: failed to process response")?,
     }
     Ok(())
 }
@@ -215,7 +230,9 @@ async fn udp_stream(
         while let Some(data) = incoming.recv().await {
             ensure!(data.payload.len() <= 65507, "Mux UDP datagram too large");
             let target = data.target.as_ref().unwrap_or(&default);
-            let address = forward::resolve(target, &limits).await?[0];
+            let address = forward::resolve(target, &limits).await.with_context(|| {
+                format!("proxy/freedom: failed to open connection to udp:{target}")
+            })?[0];
             let address = match address {
                 SocketAddr::V4(a) => SocketAddr::new(IpAddr::V6(a.ip().to_ipv6_mapped()), a.port()),
                 a => a,
@@ -228,7 +245,10 @@ async fn udp_stream(
                 );
                 peers.insert(address);
             }
-            socket.send_to(&data.payload, address).await?;
+            socket
+                .send_to(&data.payload, address)
+                .await
+                .context("send UDP datagram to destination")?;
             activity.touch();
         }
         Ok::<_, anyhow::Error>(())
@@ -236,7 +256,10 @@ async fn udp_stream(
     let down = async {
         let mut buffer = Zeroizing::new(vec![0; 65536]);
         loop {
-            let (n, source) = socket.recv_from(&mut buffer).await?;
+            let (n, source) = socket
+                .recv_from(&mut buffer)
+                .await
+                .context("read UDP datagram from destination")?;
             if n == 0 || !allowed.read().await.contains(&source) {
                 continue;
             }
@@ -248,7 +271,10 @@ async fn udp_stream(
         #[allow(unreachable_code)]
         Ok::<_, anyhow::Error>(())
     };
-    tokio::select! { r = up => r, r = down => r }
+    tokio::select! {
+        r = up => r.context("proxy/freedom: failed to process request"),
+        r = down => r.context("proxy/freedom: failed to process response"),
+    }
 }
 
 pub async fn serve(
@@ -300,6 +326,7 @@ pub async fn serve(
                             if permit.is_none() { out.send(Zeroizing::new(end(f.id, true))).await?; continue; }
                             let (sender, receiver) = mpsc::channel(2);
                             let target = f.target.context("missing Mux destination")?;
+                            let destination = target.to_string();
                             let output = out.clone(); let settings = limits.clone(); let activity = activity.clone();
                             let id = f.id; let network = f.network;
                             generation = generation.wrapping_add(1);
@@ -308,7 +335,10 @@ pub async fn serve(
                                 let _permit = permit;
                                 let result = if network == Some(1) { tcp_stream(id, target, receiver, output.clone(), settings, activity).await }
                                 else { udp_stream(id, target, receiver, output.clone(), settings, activity).await };
-                                if let Err(e) = &result { eprintln!("mux_stream={id} error={e:#}"); }
+                                if let Err(e) = &result {
+                                    let chain = e.chain().map(ToString::to_string).collect::<Vec<_>>().join(" > ");
+                                    eprintln!("mux_stream={id} destination={destination} error=common/mux: failed to handle mux stream > {chain}");
+                                }
                                 let _ = output.send(Zeroizing::new(end(id, result.is_err()))).await;
                                 (id, version)
                             });

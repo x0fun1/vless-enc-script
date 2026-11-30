@@ -1,10 +1,10 @@
 # 独立 VLESS Encryption Rust 核心
 
-版本 **0.3.3**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
+版本 **0.3.4**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
 
-当前功能均以 opt-in 方式启用；v0.3.3 增加管理器输入超时：交互提示在 20 秒内没有完成输入时自动退出并释放会话锁。本项目尚未经过独立安全审计。普通 Encryption 基线和后续实验功能的验证范围分别记录于 [VALIDATION.md](VALIDATION.md)。Debian 13 上的 v0.3.1 systemd 三节点及 NVIDIA target smoke 已完成；临时节点已删除并恢复原 0.2.0 安装。长时间运行、移动网络、其他公网目标和完整 fingerprint parity 尚未验证；off-host 入站测试未做。
+当前功能均以 opt-in 方式启用；v0.3.4 由安装器为全部节点启用统一的持久日志命名空间与约 24 小时滚动保留。本项目尚未经过独立安全审计。普通 Encryption 基线和后续实验功能的验证范围分别记录于 [VALIDATION.md](VALIDATION.md)。Debian 13 上的 v0.3.1 systemd 三节点及 NVIDIA target smoke 已完成；临时节点已删除并恢复原 0.2.0 安装。长时间运行、移动网络、其他公网目标和完整 fingerprint parity 尚未验证；off-host 入站测试未做。
 
-v0.3.3 在此前安全修复和 IPv4 优先菜单基础上增加管理器空闲退出。本轮变更与检查结果单独记录于验证文档；2026-11-24 的 Debian 13 / systemd 结果只覆盖当时的已验证基线。
+v0.3.4 增加节点 journal 命名空间与滚动保留脚本。本轮变更尚未在 Debian 实机执行；2026-11-24 的 Debian 13 / systemd 结果只覆盖当时的已验证基线。
 
 ## 已支持的范围
 
@@ -124,11 +124,15 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 
 ```bash
 systemctl status vless-rust@node-<ID> --no-pager
-journalctl -u vless-rust@node-<ID> -f --no-pager
+journalctl --namespace=vless-rust -u vless-rust@node-<ID> -f --no-pager
+journalctl --namespace=vless-rust --since "24 hours ago" --no-pager
+journalctl --namespace=vless-rust -u vless-rust@node-<ID> --since "24 hours ago" --no-pager
 systemctl restart vless-rust@node-<ID>
 ```
 
-不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口通过 `vless-rust-v0.3.3` release 中的二进制、部署包及 SHA-256 文件取得本版本。
+旧版单节点和所有模板实例统一写入 `vless-rust` 日志命名空间。安装器为此命名空间启用持久存储，并配置 journald 的 `MaxRetentionSec=25h` 与 `MaxFileSec=1h`。项目 timer 每小时轮转并清理超过 25 小时的归档日志，重启后会补跑错过的日历任务。多留一个小时用于 journal 文件边界，日志至少滚动保留一天，通常约 25–26 小时，不会在某个整点清空当天日志。策略只应用于 vless-rust 节点，不改变主机其他服务的日志设置；空间不足或高日志量触发 journald 空间上限时，实际时长仍可能缩短。
+
+不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口配置为从 `vless-rust-v0.3.4` release 下载二进制、部署包和 SHA-256 文件，发布匹配的 tag 后才会提供此版本。
 
 ## 从现有普通节点迁移
 
@@ -169,7 +173,7 @@ TCP keepalive 不会重置应用空闲计时，也不能维持已经断开的 TC
 
 默认阻止内网 / 特殊用途目标 IP 和内网域名，范围参照固定 Xray 版本；如果确实需要访问内网，可显式设置 `limits.allow_private_destinations: true`。阻止时立即记录错误并关闭，不使用 Xray 的随机黑洞等待。此策略限制服务器的出站目标，不限制客户端来源地址：局域网客户端仍可使用服务器内网地址连接本服务，由监听地址、防火墙和客户端认证决定能否访问。对 REALITY 开启该开关还会放行未经认证的 fallback 到配置的内网 target。
 
-每 30 秒输出 `stats active/accepted/errors/resumed/retry`：`retry` 统计服务端拒绝未知 / 过期 0-RTT 票据并通知客户端弃用票据的次数，不计为服务错误；它统计的是服务端发出的回退信号，不保证原请求自动重放。官方 Xray v26.11.9 收到此信号后会清除旧票据，但当前请求可能中断，后续新连接再使用完整握手。设置顶层 `log_connections: true` 可记录每次握手使用 `1rtt` / `0rtt` 和密码算法。错误日志区分 `handshake timeout`、`invalid VLESS user`、`AEAD authentication failed`、`private destination blocked`、DNS / 出站超时、应用空闲超时和半关闭空闲超时，不输出私钥。客户端网络重置单独标明发生在客户端读、写或对端流量路径。
+每 30 秒输出 `stats active/accepted/errors/resumed/retry`：`retry` 统计服务端拒绝未知 / 过期 0-RTT 票据并通知客户端弃用票据的次数，不计为服务错误；它统计的是服务端发出的回退信号，不保证原请求自动重放。官方 Xray v26.11.9 收到此信号后会清除旧票据，但当前请求可能中断，后续新连接再使用完整握手。连接失败日志带连接持续时间，并按 Xray 的组件路径组织错误链，例如 `connection ends > proxy/freedom: failed to open connection to tcp:example.com:443 > failed to get IP address for domain example.com > ...`，末尾保留 DNS、TCP 或操作系统原始错误。请求解析错误标明 VLESS 字段，Mux 错误标明 `common/mux`，转发读写区分 request / response 阶段。解析、DNS 或建连失败会按错误阶段记录目标，`log_connections: true` 还会将目标写入连接字段，并记录握手使用的 `1rtt` / `0rtt` 和密码算法。错误包含握手超时、无效 VLESS 用户、AEAD 认证失败、目标策略拒绝、DNS / 出站超时、应用空闲超时和半关闭超时等阶段。连接重置及 Broken pipe 会保留操作系统原文，并标明客户端或目标读写方向。日志不输出私钥。
 
 会话缓存满时，新握手广告为 1-RTT，已有未过期会话继续有效。单个会话超过防重放记录上限时，会要求客户端重新握手；若连接建立非常频繁，可提高该上限或将客户端链接中的 `0rtt` 改成 `1rtt`。
 
