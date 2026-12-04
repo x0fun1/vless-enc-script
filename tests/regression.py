@@ -160,6 +160,13 @@ class DeploymentInstallerTests(unittest.TestCase):
         self.assertIn("OnCalendar=hourly", timer)
         self.assertIn("Persistent=true", timer)
         self.assertIn("--rotate --vacuum-time=25h", service)
+        self.assertIn("Requires=systemd-journald@vless-rust.service", service)
+        self.assertIn("After=systemd-journald@vless-rust.service", service)
+        self.assertIn("ReadWritePaths=-/var/log/journal/%m.vless-rust -/run/log/journal/%m.vless-rust", service)
+        self.assertLess(
+            installer.index("systemctl start vless-rust-journal-retention.service"),
+            installer.index("systemctl enable --now vless-rust-journal-retention.timer"),
+        )
         self.assertIn("systemctl enable --now vless-rust-journal-retention.timer", installer)
         self.assertIn("journalctl --namespace=vless-rust", MANAGER.read_text(encoding="utf-8"))
 

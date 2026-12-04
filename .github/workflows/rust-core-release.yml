@@ -66,6 +66,8 @@ jobs:
             done
             exit "$status"
           fi
+      - name: Verify journal retention systemd units
+        run: systemd-analyze verify rust-core/systemd/vless-rust-journal-retention.service rust-core/systemd/vless-rust-journal-retention.timer
       - name: Build release binary
         working-directory: rust-core
         run: cargo build --locked --release

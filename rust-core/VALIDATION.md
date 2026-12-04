@@ -132,3 +132,12 @@ python tools/interop.py --rust target/release/vless-rust.exe --reality --vision 
 2026-11-25 12:53:53 UTC，使用官方 cargo-audit 0.23.0 与 RustSec 固定快照 `b9b8a3c2cb1f2a3c76ab17a551193568c9f8b7a4`（2026-11-25 11:10:30 UTC；1,548 条 advisory）扫描应用锁文件 131 个包、vendor 锁文件 134 个包，两次均为 0 漏洞、0 警告、退出码 0。未忽略 advisory 或排除 OS/CPU；`--no-fetch --no-yanked --json` 禁用了撤回版本检查。官方工具和数据库快照 SHA-256、锁文件哈希及原始 JSON 位置记于 [审查记录](../docs/SECURITY_REVIEW_2026-11-25.md#已知依赖漏洞检查)。这不覆盖项目代码、密码学设计或自定义 rustls 修改。
 
 实际运行 TLS provider 为 Ring/std；AWS-LC 仅源码审查。Windows 无法验证 Unix uid/gid、权限与目录同步路径，Linux CI 已加入相应用例，但尚无 GitHub 执行结果。本轮未在 Debian/systemd、Rust 1.89、发布包安装或 off-host 环境复测。官方客户端真实双向 Direct、完整 REALITY 指纹兼容性、长时间运行及移动网络行为仍未建立；合成双向测试不能代替这些证据。
+
+## 2026-12-04 日志保留安装修正候选（Windows）
+
+v0.3.4 部署时，日志保留 oneshot 服务未能启动，安装器因此回滚。代码审查发现清理命令需要直接删除 journald 归档文件，但 `ProtectSystem=strict` 将文件系统设为只读；升级过程中该命名空间 journald 也可能尚未激活。v0.3.5 候选为保留服务添加 journald 启动依赖，只开放 `vless-rust` 命名空间的持久 / 运行时 journal 目录写权限，并在启用 timer 前先执行一次清理。
+
+- Rust 测试 45 项、严格 Clippy、格式检查、locked release build 均通过。
+- 部署 / 菜单回归 21 项通过；4 项核心策略回归中 3 项通过，Unix ownership 用例在 Windows 跳过。
+- Bash 语法检查与 `git diff --check` 通过。
+- 尚未在 Linux 主机上实机运行 systemd 单元。CI 增加 `systemd-analyze verify`，其结果需等 GitHub 工作流运行后记录。
