@@ -326,6 +326,8 @@ pub async fn serve(
                             if permit.is_none() { out.send(Zeroizing::new(end(f.id, true))).await?; continue; }
                             let (sender, receiver) = mpsc::channel(2);
                             let target = f.target.context("missing Mux destination")?;
+                            // Queue the first payload before the worker can fail and drop its receiver.
+                            if f.options & 1 != 0 { sender.send(Upload { target: None, payload: f.payload }).await?; }
                             let destination = target.to_string();
                             let output = out.clone(); let settings = limits.clone(); let activity = activity.clone();
                             let id = f.id; let network = f.network;
@@ -342,7 +344,6 @@ pub async fn serve(
                                 let _ = output.send(Zeroizing::new(end(id, result.is_err()))).await;
                                 (id, version)
                             });
-                            if f.options & 1 != 0 { sender.send(Upload { target: None, payload: f.payload }).await?; }
                             streams.insert(f.id, Stream { sender, task, generation: version });
                         },
                         2 => {

@@ -278,6 +278,31 @@ async fn staggered_connect<T>(
     }
 }
 
+async fn retry_tcp_connect<T, F>(mut dial: impl FnMut() -> F) -> io::Result<T>
+where
+    F: Future<Output = io::Result<T>>,
+{
+    for delay_ms in [50, 200] {
+        match dial().await {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused
+                        | io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::HostUnreachable
+                        | io::ErrorKind::NetworkUnreachable
+                ) =>
+            {
+                sleep(Duration::from_millis(delay_ms)).await;
+            }
+            result => return result,
+        }
+    }
+    dial().await
+}
+
 pub async fn connect_tcp(target: &Target, limits: &Limits) -> Result<TcpStream> {
     let addresses = resolve(target, limits)
         .await
@@ -286,19 +311,26 @@ pub async fn connect_tcp(target: &Target, limits: &Limits) -> Result<TcpStream> 
     let (primary, fallback): (Vec<_>, Vec<_>) = addresses
         .into_iter()
         .partition(|a| a.is_ipv4() == prefer_ipv4);
-    let socket = timeout(Duration::from_secs(limits.connect_timeout_secs), async {
-        let connect = TcpStream::connect(primary.as_slice());
+    // Only dial again while the client request is still waiting to be forwarded.
+    let primary = primary.as_slice();
+    let fallback = fallback.as_slice();
+    let dial = || async move {
+        let connect = TcpStream::connect(primary);
         if fallback.is_empty() {
             connect.await
         } else {
             // Preserve DNS order within each family. A slow IPv6 (or IPv4)
             // connect must not consume the whole budget for the other family.
-            staggered_connect(connect, TcpStream::connect(fallback.as_slice())).await
+            staggered_connect(connect, TcpStream::connect(fallback)).await
         }
-    })
+    };
+    let socket = timeout(
+        Duration::from_secs(limits.connect_timeout_secs),
+        retry_tcp_connect(dial),
+    )
     .await
-    .context("TCP connect timeout")?
-    .context("TCP connect failed")
+    .context("TCP connect timeout")
+    .and_then(|result| result.context("TCP connect failed"))
     .with_context(|| format!("proxy/freedom: failed to open connection to tcp:{target}"))?;
     configure_tcp(&socket, limits).context("configure destination TCP")?;
     Ok(socket)
@@ -319,10 +351,12 @@ impl Activity {
         self.last
             .fetch_max(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
+    fn last_forwarded_at(&self) -> Instant {
+        self.epoch + Duration::from_millis(self.last.load(Ordering::Relaxed))
+    }
     async fn wait_idle_since(&self, duration: Duration, not_before: Instant) {
         loop {
-            let last = self.epoch + Duration::from_millis(self.last.load(Ordering::Relaxed));
-            let deadline = last.max(not_before) + duration;
+            let deadline = self.last_forwarded_at().max(not_before) + duration;
             if Instant::now() >= deadline {
                 return;
             }
@@ -365,6 +399,7 @@ pub async fn tcp(
         .write_response_header()
         .await
         .context("proxy/vless/inbound: failed to encode response header")?;
+    let forwarding_started = Instant::now();
     let (mut read, mut write) = socket.into_split();
     let up = async {
         let result: Result<()> = async {
@@ -395,10 +430,13 @@ pub async fn tcp(
         let result: Result<()> = async {
             let mut buffer = Zeroizing::new(vec![0; RECORD_PAYLOAD]);
             loop {
-                let n = read
-                    .read(&mut buffer)
-                    .await
-                    .context("read from destination")?;
+                let n = read.read(&mut buffer).await.with_context(|| {
+                    let idle = activity
+                        .last_forwarded_at()
+                        .max(forwarding_started)
+                        .elapsed();
+                    format!("read from destination (idle_ms={})", idle.as_millis())
+                })?;
                 if n == 0 {
                     writer.shutdown().await.context("half-close client write")?;
                     return Ok(());
@@ -511,4 +549,59 @@ pub async fn udp(
         result.context("proxy/freedom: failed to process response")
     };
     tokio::select! { r = up => r, r = down => r, r = activity.idle(limits.idle_timeout_secs) => r }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::OnceCell, future::ready};
+    use tokio::net::TcpSocket;
+
+    #[tokio::test]
+    async fn retries_when_the_destination_starts_listening() {
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = socket.local_addr().unwrap();
+        let mut bound = Some(socket);
+        let listener = OnceCell::new();
+
+        let stream = retry_tcp_connect(|| {
+            let socket = bound.take();
+            let listener = &listener;
+            async move {
+                let result = TcpStream::connect(address).await;
+                if let Some(socket) = socket {
+                    assert_eq!(
+                        result.as_ref().unwrap_err().kind(),
+                        io::ErrorKind::ConnectionRefused
+                    );
+                    listener.set(socket.listen(1).unwrap()).unwrap();
+                }
+                result
+            }
+        })
+        .await
+        .unwrap();
+
+        let (_, peer) = listener.into_inner().unwrap().accept().await.unwrap();
+        assert_eq!(peer, stream.local_addr().unwrap());
+    }
+
+    #[tokio::test]
+    async fn tcp_connect_surfaces_errors_with_bounded_attempts() {
+        for (kind, expected_attempts) in [
+            (io::ErrorKind::NetworkUnreachable, 3),
+            (io::ErrorKind::PermissionDenied, 1),
+        ] {
+            let mut attempts = 0;
+            let error = retry_tcp_connect(|| {
+                attempts += 1;
+                ready(Err::<(), _>(io::Error::from(kind)))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(attempts, expected_attempts);
+        }
+    }
 }

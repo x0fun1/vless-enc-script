@@ -1,6 +1,6 @@
 # 开发与仓库维护
 
-当前包版本为 **0.3.5**。实际执行过的检查及平台限制见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)；历史 Debian / systemd 结果只适用于文中记录的源代码和二进制。
+当前包版本为 **0.3.6**。实际执行过的检查及平台限制见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)。历史 Debian / systemd 结果适用于文中记录的源代码和二进制。
 
 ## 仓库地图
 
@@ -72,13 +72,13 @@ Rust 工具链 Action 的 `cache-workspaces` 指向 `rust-core -> target`，让�
 
 ## 版本与发布
 
-当前工作流在涉及核心、部署或工作流的 main / PR 变更，以及 `workflow_dispatch` 手动触发时执行构建和检查。它们不会发布；只有推送 `vless-rust-v*` tag 才进入发布任务，且 tag 必须与 Cargo 包版本完全匹配。新工作流尚需 GitHub 实际运行验证。
+当前工作流在涉及核心、部署或工作流的 main / PR 变更，以及 `workflow_dispatch` 手动触发时执行构建和检查。推送与 Cargo 包版本完全匹配的 `vless-rust-v*` tag 会触发发布任务。
 
 后续发布按以下顺序进行：
 
 1. 选择尚未使用的新版本，同步 `rust-core/Cargo.toml`、`rust-core/Cargo.lock` 中本包版本、根目录 `install.sh` 的 `CORE_VERSION`、`rust-core/install.sh` 的版本校验与提示，以及相关文档。CLI 版本由 `CARGO_PKG_VERSION` 派生，部署回归会从 Cargo 包版本检查两层安装器是否一致。
-2. 完成本地检查，提交待发布改动，检查 main 上 x86_64 / aarch64 两个构建结果，并按验证缺口补做 Linux 部署和权限检查。
-3. 经维护者授权，在待发布提交上创建并推送匹配的未使用 tag，例如版本 0.3.5 使用 `vless-rust-v0.3.5`。tag 触发的两个架构构建都成功且版本校验通过后，发布任务才会运行。
-4. 核对 release 记录的源码提交、两个架构的二进制、`venc`、部署归档及各自 SHA-256 文件，再检查远程安装入口取得相同新版本。
+2. 完成本地检查，提交待发布改动，并按验证缺口补做 Linux 部署和权限检查。
+3. 经维护者授权，在待发布提交上创建并推送匹配的未使用 tag，例如版本 0.3.6 使用 `vless-rust-v0.3.6`。tag 触发的两个架构构建都成功且版本校验通过后，发布任务才会运行。
+4. 核对 release 记录的源码提交、两个架构的二进制、`venc`、部署归档及各自 SHA-256 文件。下载验证通过后将同一提交推送到 `main`，再检查远程安装入口取得相同新版本。
 
 工作流使用 `gh release create`，已有同 tag release 会报错，不能覆盖既有资产。不要移动已发布 tag 或复用版本；修复已发布版本应再升版。失败后若留下草稿，先核对其源码和资产，由维护者处理后再重试。与资产一起下载的 SHA-256 文件用于完整性核对，不是签名或独立来源认证。

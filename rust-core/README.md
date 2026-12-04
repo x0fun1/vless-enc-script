@@ -1,10 +1,10 @@
 # 独立 VLESS Encryption Rust 核心
 
-版本 **0.3.5**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
+版本 **0.3.6**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
 
-当前功能均以 opt-in 方式启用；v0.3.5 修正日志保留服务的 journald 启动依赖和归档目录写权限。本项目尚未经过独立安全审计。普通 Encryption 基线和后续实验功能的验证范围分别记录于 [VALIDATION.md](VALIDATION.md)。Debian 13 上的 v0.3.1 systemd 三节点及 NVIDIA target smoke 已完成；临时节点已删除并恢复原 0.2.0 安装。长时间运行、移动网络、其他公网目标和完整 fingerprint parity 尚未验证；off-host 入站测试未做。
+本项目尚未经过独立安全审计。普通 Encryption 基线和后续实验功能的验证范围分别记录于 [VALIDATION.md](VALIDATION.md)。Debian 13 上的 v0.3.1 systemd 三节点及 NVIDIA target smoke 已完成；临时节点已删除并恢复原 0.2.0 安装。长时间运行、移动网络、其他公网目标和完整 fingerprint parity 尚未验证；off-host 入站测试未做。
 
-v0.3.5 修正日志保留单元需要先启动 journal 命名空间，并允许 vacuum 写入该命名空间的归档目录。本轮变更尚未在 Debian 实机执行；2026-11-24 的 Debian 13 / systemd 结果只覆盖当时的已验证基线。
+v0.3.6 增加服务端出站 TCP 拨号重试，首次重试等待 50 毫秒。Mux 子流拨号失败时会向客户端报告该子流的失败。普通 TCP 出站读取错误增加空闲时长 `idle_ms`。
 
 ## 已支持的范围
 
@@ -132,7 +132,7 @@ systemctl restart vless-rust@node-<ID>
 
 旧版单节点和所有模板实例统一写入 `vless-rust` 日志命名空间。安装器为此命名空间启用持久存储，并配置 journald 的 `MaxRetentionSec=25h` 与 `MaxFileSec=1h`。项目 timer 每小时轮转并清理超过 25 小时的归档日志，重启后会补跑错过的日历任务。清理服务依赖命名空间 journald，并只对该命名空间的日志目录开放写权限。多留一个小时用于 journal 文件边界，日志至少滚动保留一天，通常约 25–26 小时，不会在某个整点清空当天日志。策略只应用于 vless-rust 节点，不改变主机其他服务的日志设置；空间不足或高日志量触发 journald 空间上限时，实际时长仍可能缩短。
 
-不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口配置为从 `vless-rust-v0.3.5` release 下载二进制、部署包和 SHA-256 文件，发布匹配的 tag 后才会提供此版本。
+不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.6` release 下载二进制、部署包和 SHA-256 文件。
 
 ## 从现有普通节点迁移
 
@@ -159,7 +159,7 @@ sudo systemctl enable --now vless-rust
 | `keepalive_interval_secs` | 15 | TCP 保活探测间隔 |
 | `keepalive_retries` | 4 | Linux 等支持平台的失败探测次数 |
 | `handshake_timeout_secs` | 15 | 等待握手和认证的最长时间 |
-| `connect_timeout_secs` | 10 | DNS / 出站 TCP 连接阶段各自的超时 |
+| `connect_timeout_secs` | 10 | DNS 和出站拨号各自的超时。TCP 拨号的全部尝试共用一个预算 |
 | `idle_timeout_secs` | 900 | 双向均无应用数据的最长时间 |
 | `half_close_timeout_secs` | 30 | 一侧 EOF 后，等待另一侧数据的最长连续空闲时间；仍有数据传输时会延长 |
 | `max_connections` | 1024 | 入站连接及全部出站连接分别的总上限 |
@@ -170,6 +170,8 @@ sudo systemctl enable --now vless-rust
 | `allow_private_destinations` | false | 是否允许代理及 REALITY fallback / 采样 / 探测连接内网、回环与特殊用途目标（REALITY 部分为本轮候选变更） |
 
 TCP keepalive 不会重置应用空闲计时，也不能维持已经断开的 TCP 会话。需要超过 15 分钟无数据仍保持的应用可增大 `idle_timeout_secs`；增大会让空闲连接占用资源更久。UDP 没有 TCP keepalive。
+
+普通 TCP 和 Mux TCP 子流遇到连接拒绝、连接重置或网络不可达等拨号错误时，由服务端在总拨号时限内最多重试两轮，退避分别为 50 和 200 毫秒。拨号期间客户端请求仍在等待，出站连接建立后才开始转发数据。普通 TCP 的 `read from destination` 错误包含 `idle_ms`，表示距上一次成功转发数据的时间。尚无数据时，从出站连接建立并发送 VLESS 响应头后开始计算。已传输的 TCP 会话收到重置时，应用需建立新连接才能恢复。
 
 默认阻止内网 / 特殊用途目标 IP 和内网域名，范围参照固定 Xray 版本；如果确实需要访问内网，可显式设置 `limits.allow_private_destinations: true`。阻止时立即记录错误并关闭，不使用 Xray 的随机黑洞等待。此策略限制服务器的出站目标，不限制客户端来源地址：局域网客户端仍可使用服务器内网地址连接本服务，由监听地址、防火墙和客户端认证决定能否访问。对 REALITY 开启该开关还会放行未经认证的 fallback 到配置的内网 target。
 

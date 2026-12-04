@@ -141,3 +141,9 @@ v0.3.4 部署时，日志保留 oneshot 服务未能启动，安装器因此回�
 - 部署 / 菜单回归 21 项通过；4 项核心策略回归中 3 项通过，Unix ownership 用例在 Windows 跳过。
 - Bash 语法检查与 `git diff --check` 通过。
 - 尚未在 Linux 主机上实机运行 systemd 单元。CI 增加 `systemd-analyze verify`，其结果需等 GitHub 工作流运行后记录。
+
+## 2026-12-05 v0.3.6 出站 TCP 拨号重试（Windows）
+
+- 47 项 Rust 测试通过，覆盖目标在首次拒绝后恢复监听、重试次数上限和错误分类。格式、严格 Clippy 与 locked release 构建通过，构建产物报告版本 `0.3.6`。
+- 21 项安装与菜单回归通过。CLI 回归通过 16 项，Unix 文件属组和权限用例在 Windows 跳过。
+- 首次重试等待 50 毫秒。公网节点约 600 秒后收到 TCP 重置的触发原因待通过实际节点的 `idle_ms` 日志核对。

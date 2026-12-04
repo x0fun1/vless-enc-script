@@ -542,11 +542,10 @@ async fn serve(config: Config) -> Result<()> {
                             if req.command == 1 { forward::tcp(reader, writer, target, &config.limits, activity).await }
                             else { forward::udp(reader, writer, target, &config.limits, activity).await }
                         };
-                        result?;
                         if config.log_connections && let Some(vision) = vision_state {
                             eprintln!("connection={id} vision_direct_transitions={} vision_direct_uplink={} vision_direct_downlink={}", vision.direct_transitions(), vision.direct_uplink(), vision.direct_downlink());
                         }
-                        Ok(())
+                        result
                     }.await;
                     if let Err(error) = result {
                         if handshake::is_retry_required(&error) {
