@@ -14,6 +14,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "install.sh"
 MANAGER = ROOT / "rust-core/venc"
 IPV4_HELPER = ROOT / "rust-core/prefer-ipv4.sh"
+PACKAGE_VERSION = re.search(
+    r'(?m)^version = "([^"]+)"$', (ROOT / "rust-core/Cargo.toml").read_text(encoding="utf-8")
+).group(1)
 BASH = shutil.which("bash") or "bash"
 if os.name == "nt":
     # Git's bin/bash.exe launcher prepends real system commands to PATH,
@@ -124,12 +127,11 @@ class DeploymentInstallerTests(unittest.TestCase):
                 self.assertNotIn("Linux is required", result.stderr)
 
     def test_versioned_bundle_and_no_automatic_node_creation(self):
-        cargo = (ROOT / "rust-core/Cargo.toml").read_text(encoding="utf-8")
         install = (ROOT / "rust-core/install.sh").read_text(encoding="utf-8")
         source = INSTALLER.read_text(encoding="utf-8")
-        version = re.search(r'(?m)^version = "([^"]+)"$', cargo).group(1)
-        self.assertIn(f"vless-rust {version} reference Xray-core v26.11.9", install)
-        self.assertIn(f'CORE_VERSION="{version}"', source)
+        self.assertIn(f"vless-rust {PACKAGE_VERSION} reference Xray-core v26.11.9", install)
+        self.assertIn(f'CORE_VERSION="{PACKAGE_VERSION}"', source)
+        self.assertIn(f'VENC_VERSION="{PACKAGE_VERSION}"', MANAGER.read_text(encoding="utf-8"))
         self.assertIn('releases/download/vless-rust-v${CORE_VERSION}', source)
         self.assertIn('vless-rust-deploy.tar.gz', source)
         self.assertIn('"$release_url/$asset.sha256"', source)
@@ -214,7 +216,10 @@ class ManagerTests(unittest.TestCase):
                 [BASH, "-c", 'cygpath -u -- "$1"', "bash", str(pathlib.Path(BASH).parent)], text=True
             ).strip()
             old_path = f"{bash_path}:{old_path}"
-        self.env.update(VENC_ROOT=self.root.as_posix(), VENC_VERIFY_DELAY="0", PYTHONIOENCODING="utf-8", PATH=f"{mock_path}:{old_path}")
+        self.env.update(
+            VENC_ROOT=self.root.as_posix(), VENC_VERIFY_DELAY="0", TMPDIR=self.root.as_posix(),
+            PYTHONIOENCODING="utf-8", PATH=f"{mock_path}:{old_path}",
+        )
 
     def run_menu(self, inputs, **environment):
         result = subprocess.run([BASH, str(MANAGER)], input=inputs.encode("utf-8"), capture_output=True, timeout=30, env=self.env | environment)
@@ -232,6 +237,7 @@ class ManagerTests(unittest.TestCase):
 
     def test_opening_menu_does_not_create_node(self):
         result = self.run_menu("1\n0\n0\n")
+        self.assertIn(f"VLESS+ENC 多节点管理 v{PACKAGE_VERSION}", result.stdout)
         self.assertIn("1. 创建节点", result.stdout)
         self.assertIn("7. 重启核心（所有运行中的节点）", result.stdout)
         self.assertIn("10. 更新脚本并迁移旧版节点", result.stdout)
@@ -268,11 +274,13 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(state["vless-rust@" + node], "active")
 
     def test_idle_prompt_exits_manager_and_releases_session(self):
-        for inputs in (b"", b"1\n"):
+        update = self.write_update_installer()
+        for inputs, expected in ((b"", None), (b"1\n", "VLESS + Encryption"), (b"10\n", "版本比较：一致")):
             with self.subTest(inputs=inputs):
                 process = subprocess.Popen(
                     [BASH, str(MANAGER)], stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env | {"VENC_INPUT_TIMEOUT_SECONDS": "1"},
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    env=self.env | {"VENC_INPUT_TIMEOUT_SECONDS": "1", "FAKE_UPDATE_SCRIPT": update.as_posix()},
                 )
                 try:
                     if inputs:
@@ -286,8 +294,10 @@ class ManagerTests(unittest.TestCase):
                         process.communicate()
                 self.assertEqual(returncode, 0, stderr.decode("utf-8"))
                 self.assertIn("venc 已退出并释放管理锁", stderr.decode("utf-8"))
-                if inputs:
-                    self.assertIn("VLESS + Encryption", stdout.decode("utf-8"))
+                if expected:
+                    self.assertIn(expected, stdout.decode("utf-8"))
+                self.assertFalse(list(self.root.glob("venc-update.*")))
+                self.assertFalse((self.root / "update-called").exists())
 
     def test_menu_enables_ipv4_preference_and_helper_restores_original_rules(self):
         config = self.root / "etc/gai.conf"
@@ -408,6 +418,41 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(legacy.read_bytes(), before)
         self.assertEqual(len(self.configs()), 1)
 
+    def write_update_installer(self, version=PACKAGE_VERSION):
+        update = self.root / "update-installer.sh"
+        update.write_text(
+            '#!/usr/bin/env bash\n'
+            f'CORE_VERSION="{version}"\n'
+            '[[ "$1" == --no-menu ]] || exit 2\n'
+            'printf updated > "$VENC_ROOT/update-called"\n',
+            encoding="utf-8", newline="\n",
+        )
+        return update
+
+    def test_update_option_compares_versions_before_confirming(self):
+        prefix, patch = PACKAGE_VERSION.rsplit(".", 1)
+        for version, comparison in (
+            (PACKAGE_VERSION, "一致，当前脚本已是最新可更新版本"),
+            (f"{prefix}.{int(patch) + 10}", "不一致，GitHub 有新版本"),
+            ("0.0.0", "不一致，当前脚本较新"),
+            ("unknown", "暂时无法判断"),
+        ):
+            with self.subTest(version=version):
+                update = self.write_update_installer(version)
+                result = self.run_menu("10\nn\n0\n", FAKE_UPDATE_SCRIPT=update.as_posix())
+                shown_version = "无法识别" if version == "unknown" else f"v{version}"
+                self.assertIn(f"当前脚本版本：v{PACKAGE_VERSION}", result.stdout)
+                self.assertIn(f"GitHub 最新可更新版本：{shown_version}", result.stdout)
+                self.assertIn(f"版本比较：{comparison}", result.stdout)
+                self.assertFalse((self.root / "update-called").exists())
+                self.assertFalse(list(self.root.glob("venc-update.*")))
+
+    def test_update_option_reports_unavailable_version_on_download_failure(self):
+        result = self.run_menu("10\n0\n", FAKE_UPDATE_SCRIPT="")
+        self.assertIn(f"当前脚本版本：v{PACKAGE_VERSION}", result.stdout)
+        self.assertIn("无法获取 GitHub 可更新版本，暂时无法比较", result.stderr)
+        self.assertFalse(list(self.root.glob("venc-update.*")))
+
     def prepare_update_with_legacy_node(self):
         directory = self.root / "usr/local/etc/vless-rust"
         directory.mkdir(parents=True)
@@ -417,9 +462,7 @@ class ManagerTests(unittest.TestCase):
         (directory / "public-host").write_text("old.example.com\n")
         state = {"vless-rust": "active", "enabled:vless-rust": "enabled"}
         (self.root / "fake-state.json").write_text(json.dumps(state))
-        update = self.root / "update-installer.sh"
-        update.write_text('#!/usr/bin/env bash\n[[ "$1" == --no-menu ]] || exit 2\nprintf updated > "$VENC_ROOT/update-called"\n', encoding="utf-8")
-        return legacy, node_uuid, update
+        return legacy, node_uuid, self.write_update_installer()
 
     def test_update_option_migrates_legacy_node_and_keeps_credentials(self):
         legacy, node_uuid, update = self.prepare_update_with_legacy_node()
@@ -432,6 +475,7 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual((migrated / "config.json").read_bytes(), before)
         self.assertEqual((migrated / "public-host").read_text(), "old.example.com\n")
         self.assertIn("旧版节点已迁移", result.stdout)
+        self.assertFalse(list(self.root.glob("venc-update.*")))
         state = json.loads((self.root / "fake-state.json").read_text())
         self.assertEqual(state["vless-rust"], "inactive")
         self.assertEqual(state["vless-rust@" + node_id], "active")

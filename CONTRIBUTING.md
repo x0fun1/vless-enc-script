@@ -1,6 +1,6 @@
 # 开发与仓库维护
 
-当前包版本为 **0.3.6**。实际执行过的检查及平台限制见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)。历史 Debian / systemd 结果适用于文中记录的源代码和二进制。
+当前包版本为 **0.3.7**。实际执行过的检查及平台限制见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)。历史 Debian / systemd 结果适用于文中记录的源代码和二进制。
 
 ## 仓库地图
 
@@ -76,7 +76,7 @@ Rust 工具链 Action 的 `cache-workspaces` 指向 `rust-core -> target`，让�
 
 后续发布按以下顺序进行：
 
-1. 选择尚未使用的新版本，同步 `rust-core/Cargo.toml`、`rust-core/Cargo.lock` 中本包版本、根目录 `install.sh` 的 `CORE_VERSION`、`rust-core/install.sh` 的版本校验与提示，以及相关文档。CLI 版本由 `CARGO_PKG_VERSION` 派生，部署回归会从 Cargo 包版本检查两层安装器是否一致。
+1. 选择尚未使用的新版本，同步 `rust-core/Cargo.toml`、`rust-core/Cargo.lock` 中本包版本、根目录 `install.sh` 的 `CORE_VERSION`、`rust-core/install.sh` 的版本校验与提示、`rust-core/venc` 的 `VENC_VERSION`，以及相关文档。CLI 版本由 `CARGO_PKG_VERSION` 派生，部署回归会检查两层安装器和菜单的版本是否与 Cargo 包一致。
 2. 完成本地检查，提交待发布改动，并按验证缺口补做 Linux 部署和权限检查。
 3. 经维护者授权，在待发布提交上创建并推送匹配的未使用 tag，例如版本 0.3.6 使用 `vless-rust-v0.3.6`。tag 触发的两个架构构建都成功且版本校验通过后，发布任务才会运行。
 4. 核对 release 记录的源码提交、两个架构的二进制、`venc`、部署归档及各自 SHA-256 文件。下载验证通过后将同一提交推送到 `main`，再检查远程安装入口取得相同新版本。

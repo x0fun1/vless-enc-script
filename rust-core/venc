@@ -2,6 +2,8 @@
 set -Eeuo pipefail
 umask 077
 
+VENC_VERSION="0.3.7"
+
 # VENC_ROOT is useful for isolated regression tests; production defaults to /.
 PREFIX=${VENC_ROOT:-}
 CORE=$PREFIX/usr/local/bin/vless-rust
@@ -348,21 +350,45 @@ migrate_legacy_node() {
     printf '\n旧版节点已迁移至 %s，UUID、端口、Encryption/Reality/ML-DSA-65/Vision 配置均保留。\n' "$destination"
     printf '新服务：%s；运行状态：%s；端口：%s/TCP。\n' "$service" "$(if [[ "$old_active" == true ]]; then printf 'active'; else printf 'inactive'; fi)" "$port"
 }
-update_and_migrate() {
-    local installer status answer
-    read_prompt '将从 GitHub 下载并运行最新版安装脚本，随后迁移旧版节点。继续？[y/N] ' answer || return 1
-    [[ "$answer" =~ ^[Yy]$ ]] || return 0
-    command -v curl >/dev/null 2>&1 || { fail '缺少 curl，无法在线更新。'; return 1; }
-    installer=$(mktemp) || return 1
-    exec 9>&-
-    if curl --proto '=https' --tlsv1.2 -fL --retry 3 \
-        https://raw.githubusercontent.com/x0fun1/vless-enc-script/main/install.sh -o "$installer" &&
-       bash "$installer" --no-menu; then
-        status=0
-    else
-        status=$?
+confirm_online_update() {
+    local installer=$1 github_version answer
+    printf '\n当前脚本版本：v%s\n正在查询 GitHub 可更新版本……\n' "$VENC_VERSION"
+    if ! curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 5 --max-time 10 \
+        --retry 2 --retry-max-time 10 \
+        https://raw.githubusercontent.com/x0fun1/vless-enc-script/main/install.sh -o "$installer"; then
+        fail '无法获取 GitHub 可更新版本，暂时无法比较。'
+        return 1
     fi
+    # Read the release pinned by the installer without executing the script.
+    github_version=$(sed -n 's/^CORE_VERSION="\([^"]*\)"$/\1/p' "$installer") || return 1
+    if [[ "$github_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        printf 'GitHub 最新可更新版本：v%s\n' "$github_version"
+        if [[ "$github_version" == "$VENC_VERSION" ]]; then
+            printf '版本比较：一致，当前脚本已是最新可更新版本。\n'
+        elif printf '%s\n' "$VENC_VERSION" "$github_version" | LC_ALL=C sort -VC; then
+            printf '版本比较：不一致，GitHub 有新版本。\n'
+        else
+            printf '版本比较：不一致，当前脚本较新，继续将尝试安装较旧版本。\n'
+        fi
+    else
+        printf 'GitHub 最新可更新版本：无法识别\n版本比较：暂时无法判断。\n'
+    fi
+    read_prompt '是否继续执行 GitHub 安装脚本并检查旧版节点迁移？[y/N] ' answer && [[ "$answer" =~ ^[Yy]$ ]]
+}
+update_and_migrate() {
+    local installer status=0
+    command -v curl >/dev/null 2>&1 || { fail '缺少 curl，无法在线更新。'; return 1; }
+    installer=$(mktemp -t venc-update.XXXXXX) || return 1
+    trap "rm -f -- $(printf '%q' "$installer")" EXIT
+    if ! confirm_online_update "$installer"; then
+        rm -f -- "$installer"
+        trap - EXIT
+        return 0
+    fi
+    exec 9>&-
+    bash "$installer" --no-menu || status=$?
     rm -f -- "$installer"
+    trap - EXIT
     exec 9>"$CONFIG_DIR/.manager.lock"
     if ! flock -n 9; then
         fail '更新已结束，但无法重新取得管理锁；请重新运行 sudo venc。'
@@ -445,7 +471,7 @@ main() {
     flock -n 9 || { fail '另一个 venc 会话正在运行，请稍后重试。'; return 1; }
     if [[ ! -t 0 && -t 1 && -r /dev/tty ]]; then exec </dev/tty; fi
     while true; do
-        printf '\nVLESS+ENC 多节点管理\n'
+        printf '\nVLESS+ENC 多节点管理 v%s\n' "$VENC_VERSION"
         printf '1. 创建节点\n2. 删除指定节点\n3. 显示节点信息\n4. 停止指定节点\n5. 卸载核心和全部节点\n'
         printf '6. 启动指定节点\n7. 重启核心（所有运行中的节点）\n8. 查看节点日志\n9. 查看节点状态\n10. 更新脚本并迁移旧版节点\n11. 设置 IPv4 优先（保留 IPv6）\n0. 退出\n'
         read_prompt '请选择 [0-11]: ' choice || return 0
