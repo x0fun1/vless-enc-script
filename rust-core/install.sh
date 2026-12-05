@@ -50,7 +50,7 @@ if [[ -z "$BINARY" ]]; then
     cargo build --manifest-path "$ROOT/Cargo.toml" --locked --release
     BINARY="$ROOT/target/release/vless-rust"
 fi
-[[ -x "$BINARY" && "$("$BINARY" version)" == 'vless-rust 0.3.7 reference Xray-core v26.11.9' ]] || { printf 'Expected vless-rust 0.3.7, reference Xray-core v26.11.9.\n' >&2; exit 1; }
+[[ -x "$BINARY" && "$("$BINARY" version)" == 'vless-rust 0.3.8 reference Xray-core v26.11.9' ]] || { printf 'Expected vless-rust 0.3.8, reference Xray-core v26.11.9.\n' >&2; exit 1; }
 if ! getent group vless-rust >/dev/null; then groupadd --system vless-rust; fi
 if ! id vless-rust >/dev/null 2>&1; then useradd --system --gid vless-rust --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin vless-rust; fi
 install -d -m 0750 -o root -g vless-rust /usr/local/etc/vless-rust /usr/local/etc/vless-rust/nodes
@@ -64,7 +64,13 @@ if [[ -n "$CONFIG" ]]; then
     [[ ! -f "$CONF" ]] || cmp -s "$CONFIG" "$CONF" || { printf 'Existing legacy node differs; create a separate node using venc.\n' >&2; exit 1; }
 fi
 for config in "$CONF" /usr/local/etc/vless-rust/nodes/node-*/config.json; do
-    [[ ! -f "$config" ]] || "$BINARY" check --config "$config"
+    if [[ -f "$config" ]] && ! "$BINARY" check --config "$config"; then
+        printf 'Existing node is incompatible with the new core: %s\n' "$config" >&2
+        printf 'For retired X25519 authentication, convert with the installed core before updating:\n' >&2
+        printf '  %q configure --config %q --host YOUR_SERVER_IP --auth mlkem768 --rekey\n' "$CORE" "$config" >&2
+        printf 'Save the new link for clients, restart that node, then retry the update.\n' >&2
+        exit 1
+    fi
 done
 for unit in vless-rust.service vless-rust@.service vless-rust-journal-retention.service vless-rust-journal-retention.timer; do
     path=/etc/systemd/system/$unit

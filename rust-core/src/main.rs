@@ -37,23 +37,17 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::Semaphore, task::JoinSet, time::timeout};
 use uuid::Uuid;
-use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 const REFERENCE: &str = "Xray-core v26.11.9";
 
 fn public_key(private: &[u8]) -> Result<Vec<u8>> {
-    if private.len() == 32 {
-        let secret = StaticSecret::from(<[u8; 32]>::try_from(private)?);
-        Ok(PublicKey::from(&secret).as_bytes().to_vec())
-    } else {
-        Ok(
-            ml_kem::DecapsulationKey::<MlKem768>::new_from_slice(private)?
-                .encapsulation_key()
-                .to_bytes()
-                .to_vec(),
-        )
-    }
+    Ok(
+        ml_kem::DecapsulationKey::<MlKem768>::new_from_slice(private)?
+            .encapsulation_key()
+            .to_bytes()
+            .to_vec(),
+    )
 }
 
 fn subscription(config: &Config, host: &str) -> Result<String> {
@@ -111,19 +105,12 @@ fn subscription(config: &Config, host: &str) -> Result<String> {
     ))
 }
 
-fn keypair(auth: &str, appearance: &str) -> Result<(String, String)> {
+fn keypair(appearance: &str) -> Result<(String, String)> {
     ensure!(
         ["native", "xorpub", "random"].contains(&appearance),
         "invalid appearance"
     );
-    let mut private = Zeroizing::new(vec![
-        0;
-        match auth {
-            "x25519" => 32,
-            "mlkem768" => 64,
-            _ => bail!("invalid authentication mode"),
-        }
-    ]);
+    let mut private = Zeroizing::new(vec![0; 64]);
     OsRng.fill_bytes(&mut private);
     let public = public_key(&private)?;
     Ok((
@@ -593,7 +580,7 @@ fn main() -> Result<()> {
     let command = args.first().map(String::as_str).unwrap_or("help");
     if ["help", "--help", "-h"].contains(&command) {
         println!(
-            "vless-rust {} (reference {REFERENCE})\n\nCommands:\n  init --config FILE --host HOST [--listen-host IP] [--port PORT] [--uuid UUID] [--auth x25519|mlkem768] [--mode native|xorpub|random] [--vision] [--reality [--server-name DOMAIN] [--target HOST:PORT] [--mldsa65]]\n  configure --config FILE --host HOST [--listen-host IP] [--port PORT] [--uuid UUID] [--rekey] [--vision|--no-vision] [--mldsa65|--no-mldsa65] [--auth x25519|mlkem768] [--mode native|xorpub|random]\n  link --config FILE --host HOST\n  keygen [--auth x25519|mlkem768] [--mode native|xorpub|random]\n  check --config FILE\n  run --config FILE\n  version\n  capabilities\n\nSupports VLESS Encryption and experimental REALITY + XTLS Vision over direct TCP with optional ML-DSA-65 proof. Default REALITY SNI/target: www.nvidia.com / www.nvidia.com:443. Target-derived shaping is limited and not full fingerprint replication.\nConfiguration contains private keys: keep them private.",
+            "vless-rust {} (reference {REFERENCE})\n\nCommands:\n  init --config FILE --host HOST [--listen-host IP] [--port PORT] [--uuid UUID] [--auth mlkem768] [--mode native|xorpub|random] [--vision] [--reality [--server-name DOMAIN] [--target HOST:PORT] [--mldsa65]]\n  configure --config FILE --host HOST [--listen-host IP] [--port PORT] [--uuid UUID] [--rekey] [--vision|--no-vision] [--mldsa65|--no-mldsa65] [--auth mlkem768] [--mode native|xorpub|random]\n  link --config FILE --host HOST\n  keygen [--auth mlkem768] [--mode native|xorpub|random]\n  check --config FILE\n  run --config FILE\n  version\n  capabilities\n\nAll nodes use ML-KEM-768 authentication. Supports VLESS Encryption and experimental REALITY + XTLS Vision over direct TCP with optional ML-DSA-65 proof. VLESS Encryption retains its ML-KEM-768 + X25519 hybrid ephemeral exchange; REALITY uses X25519 keys for Xray compatibility. Default REALITY SNI/target: www.nvidia.com / www.nvidia.com:443. Target-derived shaping is limited and not full fingerprint replication.\nConfiguration contains private keys: keep them private.",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -617,7 +604,6 @@ fn main() -> Result<()> {
     let mut port = None;
     let mut listen_host = None;
     let mut uuid = None;
-    let mut auth = None;
     let mut mode = None;
     let mut rekey = false;
     let mut use_reality = false;
@@ -693,7 +679,12 @@ fn main() -> Result<()> {
             ("import-xray", "--port") => port = Some(value.parse::<u16>().context("invalid port")?),
             ("init", "--server-name") => server_name = Some(value.clone()),
             ("init", "--target") => target = Some(value.clone()),
-            ("keygen" | "init" | "configure", "--auth") => auth = Some(value.as_str()),
+            ("keygen" | "init" | "configure", "--auth") => {
+                ensure!(
+                    value == "mlkem768",
+                    "only ML-KEM-768 authentication (--auth mlkem768) is supported"
+                );
+            }
             ("keygen" | "init" | "configure", "--mode") => mode = Some(value.as_str()),
             _ => bail!("unknown command or option: {command} {option}"),
         }
@@ -701,8 +692,7 @@ fn main() -> Result<()> {
     }
     match command {
         "keygen" => {
-            let (decryption, encryption) =
-                keypair(auth.unwrap_or("x25519"), mode.unwrap_or("native"))?;
+            let (decryption, encryption) = keypair(mode.unwrap_or("native"))?;
             println!(
                 "{}",
                 serde_json::json!({"decryption": decryption, "encryption": encryption})
@@ -718,7 +708,7 @@ fn main() -> Result<()> {
                         .all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c)),
                 "invalid subscription host"
             );
-            let (decryption, _) = keypair(auth.unwrap_or("x25519"), mode.unwrap_or("native"))?;
+            let (decryption, _) = keypair(mode.unwrap_or("native"))?;
             let uuid = uuid.unwrap_or_else(Uuid::new_v4);
             ensure!(!mldsa65 || use_reality, "--mldsa65 requires --reality");
             let config = Config {
@@ -757,26 +747,23 @@ fn main() -> Result<()> {
         }
         "configure" => {
             let path = Path::new(path.context("--config required")?);
-            let mut config = Config::load(path)?;
-            let old = EncryptionConfig::parse(&config.decryption)?;
-            let old_auth = if old.keys.first().context("missing auth key")?.len() == 32 {
-                "x25519"
+            let mut config = if rekey {
+                Config::read(path)?
             } else {
-                "mlkem768"
+                Config::load(path)?
             };
-            let old_mode = match old.appearance {
-                config::Appearance::Native => "native",
-                config::Appearance::XorPub => "xorpub",
-                config::Appearance::Random => "random",
-            };
-            let new_auth = auth.unwrap_or(old_auth);
+            let old_mode = config
+                .decryption
+                .split('.')
+                .nth(1)
+                .context("missing encryption appearance")?;
             let new_mode = mode.unwrap_or(old_mode);
             ensure!(
-                rekey || (new_auth == old_auth && new_mode == old_mode),
-                "changing auth or mode requires --rekey"
+                rekey || new_mode == old_mode,
+                "changing mode requires --rekey"
             );
             if rekey {
-                config.decryption = Zeroizing::new(keypair(new_auth, new_mode)?.0);
+                config.decryption = Zeroizing::new(keypair(new_mode)?.0);
             }
             config.listen = SocketAddr::new(
                 listen_host.unwrap_or(config.listen.ip()),

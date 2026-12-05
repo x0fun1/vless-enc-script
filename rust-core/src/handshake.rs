@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 
 type KemSecret = ml_kem::DecapsulationKey<MlKem768>;
 type KemPublic = ml_kem::EncapsulationKey<MlKem768>;
+const AUTH_CIPHERTEXT_BYTES: usize = 1088;
 
 #[derive(Debug)]
 pub struct RetryRequired;
@@ -47,12 +48,8 @@ fn resume_requires_new_handshake(error: &anyhow::Error) -> bool {
     )
 }
 
-enum AuthSecret {
-    X25519(StaticSecret),
-    MlKem(Box<KemSecret>),
-}
 struct AuthKey {
-    secret: AuthSecret,
+    secret: Box<KemSecret>,
     public: Vec<u8>,
 }
 
@@ -73,22 +70,20 @@ pub struct Server {
 
 impl Server {
     pub fn new(config: EncryptionConfig, limits: Limits) -> Result<Self> {
+        ensure!(
+            (1..=8).contains(&config.keys.len()),
+            "one to eight ML-KEM authentication keys are required"
+        );
         let mut keys = Vec::new();
-        let mut relays_length = 0;
         for bytes in &config.keys {
-            let (secret, public, size) = if bytes.len() == 32 {
-                let secret = StaticSecret::from(<[u8; 32]>::try_from(bytes.as_slice())?);
-                let public = PublicKey::from(&secret).as_bytes().to_vec();
-                (AuthSecret::X25519(secret), public, 32)
-            } else {
-                let secret = KemSecret::new_from_slice(bytes).context("ML-KEM seed")?;
-                let public = secret.encapsulation_key().to_bytes().to_vec();
-                (AuthSecret::MlKem(Box::new(secret)), public, 1088)
-            };
-            relays_length += size + 32;
-            keys.push(AuthKey { secret, public });
+            let secret = KemSecret::new_from_slice(bytes).context("ML-KEM seed")?;
+            let public = secret.encapsulation_key().to_bytes().to_vec();
+            keys.push(AuthKey {
+                secret: Box::new(secret),
+                public,
+            });
         }
-        relays_length -= 32;
+        let relays_length = keys.len() * (AUTH_CIPHERTEXT_BYTES + 32) - 32;
         Ok(Self {
             keys,
             relays_length,
@@ -164,34 +159,19 @@ impl Server {
         let mut previous: Option<HeaderMask> = None;
         let mut nfs = Zeroizing::new([0; 32]);
         for (j, key) in self.keys.iter().enumerate() {
-            let size = match key.secret {
-                AuthSecret::X25519(_) => 32,
-                AuthSecret::MlKem(_) => 1088,
-            };
             if let Some(mask) = &mut previous {
                 mask.apply_keystream(&mut relays[offset..offset + 32]);
             }
             if self.appearance != Appearance::Native {
-                header_mask(&key.public, &iv).apply_keystream(&mut relays[offset..offset + size]);
+                header_mask(&key.public, &iv)
+                    .apply_keystream(&mut relays[offset..offset + AUTH_CIPHERTEXT_BYTES]);
             }
-            match &key.secret {
-                AuthSecret::X25519(secret) => {
-                    let peer: [u8; 32] = relays[offset..offset + 32].try_into()?;
-                    ensure!(peer[31] <= 127, "noncanonical X25519 authentication key");
-                    let shared = secret.diffie_hellman(&PublicKey::from(peer));
-                    ensure!(
-                        shared.was_contributory(),
-                        "invalid X25519 authentication key"
-                    );
-                    nfs.copy_from_slice(shared.as_bytes());
-                }
-                AuthSecret::MlKem(secret) => {
-                    let shared =
-                        Zeroizing::new(secret.decapsulate_slice(&relays[offset..offset + size])?);
-                    nfs.copy_from_slice(&shared);
-                }
-            }
-            offset += size;
+            let shared = Zeroizing::new(
+                key.secret
+                    .decapsulate_slice(&relays[offset..offset + AUTH_CIPHERTEXT_BYTES])?,
+            );
+            nfs.copy_from_slice(&shared);
+            offset += AUTH_CIPHERTEXT_BYTES;
             if j + 1 < self.keys.len() {
                 let mut mask = header_mask(&nfs[..], &iv);
                 mask.apply_keystream(&mut relays[offset..offset + 32]);
@@ -331,7 +311,7 @@ mod tests {
         let config = EncryptionConfig {
             appearance: Appearance::Native,
             lifetime: 600,
-            keys: vec![Zeroizing::new(vec![42; 32])],
+            keys: vec![Zeroizing::new(vec![42; 64])],
         };
         let limits = Limits {
             max_sessions,

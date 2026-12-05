@@ -3,7 +3,7 @@ set -Eeuo pipefail
 umask 077
 
 SCRIPT_VERSION="v26.11.26-rust"
-CORE_VERSION="0.3.7"
+CORE_VERSION="0.3.8"
 CORE_REFERENCE="Xray-core v26.11.9"
 BUILD_ROOT=/usr/local/lib/vless-rust-build
 WORK_DIR=''
@@ -14,18 +14,18 @@ VLESS Encryption Rust installer ${SCRIPT_VERSION}
 Usage: sudo bash install.sh [options]
   --port PORT       Default port for this menu session (otherwise random 10000-60000)
   --host HOST       Public IP/hostname for new nodes (auto-detected if omitted)
-  --auth MODE       x25519 or mlkem768 (default: x25519)
+  --auth MODE       mlkem768 (ML-KEM-768 authentication, default and only mode)
   --mode MODE       native, xorpub, or random (default: native)
   --no-menu         Install/update only; do not open the interactive menu
   -h, --help        Show this help
 
 Installs the independent Rust core, then opens the venc multi-node menu.
 No node or client link is created until you choose Create node.
-Supports VLESS Encryption and experimental REALITY + XTLS Vision over direct TCP, with optional ML-DSA-65 certificate proof. The menu offers X25519- and ML-KEM-768-authenticated REALITY + Vision nodes. Target-derived TLS shaping is limited and does not provide full fingerprint parity.
+Supports VLESS Encryption and experimental REALITY + XTLS Vision over direct TCP, with optional ML-DSA-65 certificate proof. All nodes are ML-KEM-768-authenticated and use ML-KEM-768 + X25519 hybrid key exchange. Target-derived TLS shaping is limited and does not provide full fingerprint parity.
 EOF
 }
 fail() { printf 'Error: %s\n' "$*" >&2; exit 1; }
-port='' host='' auth=x25519 mode=native menu=true
+port='' host='' auth=mlkem768 mode=native menu=true
 while (($#)); do
     case "$1" in
         --port|--host|--auth|--mode)
@@ -40,7 +40,7 @@ done
 if [[ -n "$port" ]]; then
     [[ "$port" =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || fail 'Port must be between 1 and 65535.'
 fi
-[[ "$auth" == x25519 || "$auth" == mlkem768 ]] || fail 'Auth must be x25519 or mlkem768.'
+[[ "$auth" == mlkem768 ]] || fail 'Only ML-KEM-768 authentication (--auth mlkem768) is supported.'
 [[ "$mode" == native || "$mode" == xorpub || "$mode" == random ]] || fail 'Mode must be native, xorpub, or random.'
 [[ -z "$host" || "$host" =~ ^[A-Za-z0-9.:-]+$ ]] || fail 'Host contains unsupported characters.'
 [[ "$(uname -s)" == Linux ]] || fail 'Linux is required.'
@@ -95,5 +95,5 @@ printf 'Installing core and management menu (no node will be created)...\n'
 bash "$WORK_DIR/deploy/install.sh" --binary "$binary"
 printf '\n安装完成。已有节点保持不变；请选择菜单 1 自行创建节点。\n以后可运行 sudo venc 管理多个节点。\n'
 if [[ "$menu" == true ]]; then
-    VENC_DEFAULT_PORT=$port VENC_DEFAULT_HOST=$host VENC_DEFAULT_AUTH=$auth VENC_DEFAULT_MODE=$mode /usr/local/bin/venc
+    VENC_DEFAULT_PORT=$port VENC_DEFAULT_HOST=$host VENC_DEFAULT_MODE=$mode /usr/local/bin/venc
 fi

@@ -273,13 +273,12 @@ def main():
         TlsEcho.context = tls_context
     with service(Echo) as target, service(UdpEcho, udp=True) as udp_target, service(TlsEcho) as tls_target:
         if args.quick:
-            quick_auth = ("x25519", "mlkem768") if args.reality and args.vision else ("x25519",)
             quick_mux = (False, True) if args.reality and args.vision else (False,)
-            variants = [(auth, args.appearance or "native", "aes", mux) for auth in quick_auth for mux in quick_mux]
+            variants = [("mlkem768", args.appearance or "native", "aes", mux) for mux in quick_mux]
         else:
-            variants = [(a, m, c, mux) for a in ("x25519", "mlkem768") for m in ("native", "xorpub", "random") for c in ("aes", "chacha") for mux in (False, True)]
+            variants = [("mlkem768", m, c, mux) for m in ("native", "xorpub", "random") for c in ("aes", "chacha") for mux in (False, True)]
         if not args.quick:
-            variants += [(a, m, "aes", -1) for a in ("x25519", "mlkem768") for m in ("native", "xorpub", "random")]
+            variants += [("mlkem768", m, "aes", -1) for m in ("native", "xorpub", "random")]
         if args.relays_only:
             variants = [("relay8", m, c, False) for m in ("native", "xorpub", "random") for c in ("aes", "chacha")]
         for auth, mode, cipher, mux in variants:
@@ -287,7 +286,7 @@ def main():
             with tempfile.TemporaryDirectory(dir=output) as directory:
                 d = pathlib.Path(directory)
                 if auth == "relay8":
-                    pairs = [json.loads(subprocess.check_output([str(args.rust), "keygen", "--auth", "x25519" if i % 2 == 0 else "mlkem768", "--mode", mode], text=True, creationflags=CREATE_FLAGS)) for i in range(8)]
+                    pairs = [json.loads(subprocess.check_output([str(args.rust), "keygen", "--auth", "mlkem768", "--mode", mode], text=True, creationflags=CREATE_FLAGS)) for _ in range(8)]
                     keys = {field: ".".join(pairs[0][field].split(".")[:3] + [p[field].split(".")[-1] for p in pairs]) for field in ("decryption", "encryption")}
                 else:
                     keys = json.loads(subprocess.check_output([str(args.rust), "keygen", "--auth", auth, "--mode", mode], text=True, creationflags=CREATE_FLAGS))
@@ -337,7 +336,7 @@ def main():
                                 tls_case(socks, tls_target)
                             tcp_case(socks, target, domain=True)
                             udp_case(socks, udp_target)
-                            if auth == "x25519" and mode == "native" and cipher == "aes":
+                            if auth == "mlkem768" and mode == "native" and cipher == "aes":
                                 with service(Echo, ipv6=True) as target6, service(UdpEcho, udp=True, ipv6=True) as udp6:
                                     tcp_case(socks, target6, ipv6=True)
                                     udp_case(socks, udp6, ipv6=True)
@@ -378,7 +377,7 @@ def main():
                         bad_output = bad_log.read_text(errors="replace")
                         assert "is using ML-DSA-65 for cert's extra verification: true" in bad_output, bad_output
                         assert "uConn.Verified: true" not in bad_output, bad_output
-                        assert "REALITY TLS handshake: received fatal alert: BadCertificate" in server_log.read_text(errors="replace"), "wrong ML-DSA verification key was not rejected by TLS CertificateVerify handling"
+                        assert "REALITY TLS handshake > received fatal alert: BadCertificate" in server_log.read_text(errors="replace"), "wrong ML-DSA verification key was not rejected by TLS CertificateVerify handling"
                         assert not bad_request_succeeded, "invalid ML-DSA verification key unexpectedly opened a proxy stream"
                 log = server_log.read_text(errors="replace")
                 if args.reality:

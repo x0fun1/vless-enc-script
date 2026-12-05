@@ -1,6 +1,6 @@
 [package]
 name = "vless-rust"
-version = "0.3.7"
+version = "0.3.8"
 edition = "2024"
 rust-version = "1.89"
 license = "GPL-3.0-or-later"

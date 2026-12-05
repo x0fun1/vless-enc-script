@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 umask 077
 
-VENC_VERSION="0.3.7"
+VENC_VERSION="0.3.8"
 
 # VENC_ROOT is useful for isolated regression tests; production defaults to /.
 PREFIX=${VENC_ROOT:-}
@@ -158,11 +158,11 @@ verify_service() {
 }
 create_node() {
     local type input port host name target id directory staged link service
-    local auth=${VENC_DEFAULT_AUTH:-x25519} mode=${VENC_DEFAULT_MODE:-native} capabilities
+    local mode=${VENC_DEFAULT_MODE:-native} capabilities
     local -a options=()
     [[ -x "$CORE" && -f "$TEMPLATE" ]] || { fail '请先运行安装脚本安装核心及多节点服务模板。'; return 1; }
     capabilities=$("$CORE" capabilities) || { fail '无法读取核心功能列表。'; return 1; }
-    printf '\n1. VLESS + Encryption（无 Reality）\n2. VLESS + Encryption + Reality + XTLS Vision（实验性，X25519）\n3. VLESS + Encryption + Reality + XTLS Vision（实验性，ML-KEM-768）\n0. 返回\n'
+    printf '\n1. VLESS + Encryption（ML-KEM-768 + X25519）\n2. VLESS + Encryption + Reality + XTLS Vision（实验性，ML-KEM-768 + X25519）\n0. 返回\n'
     read_prompt '请选择节点类型 [1]: ' type || return 1
     type=${type:-1}
     case "$type" in
@@ -170,12 +170,6 @@ create_node() {
         1) ;;
         2)
             [[ "$capabilities" == *reality-experimental* && "$capabilities" == *xtls-vision* ]] || { fail '当前核心不支持 Reality + Vision，请先更新核心。'; return 1; }
-            auth=x25519
-            options+=(--reality --vision)
-            ;;
-        3)
-            [[ "$capabilities" == *reality-experimental* && "$capabilities" == *xtls-vision* ]] || { fail '当前核心不支持 Reality + Vision，请先更新核心。'; return 1; }
-            auth=mlkem768
             options+=(--reality --vision)
             ;;
         *) fail '无效的节点类型。'; return 1 ;;
@@ -191,7 +185,7 @@ create_node() {
         read_prompt '无法检测公网 IP，请输入公网 IP/域名: ' host || return 1
         [[ "$host" =~ ^[A-Za-z0-9.:-]+$ ]] || { fail '无效的公网地址。'; return 1; }
     fi
-    if [[ "$type" == 2 || "$type" == 3 ]]; then
+    if [[ "$type" == 2 ]]; then
         read_prompt 'REALITY SNI [www.nvidia.com]: ' name || return 1
         name=${name:-www.nvidia.com}
         read_prompt 'REALITY 目标 HOST:PORT [www.nvidia.com:443]: ' target || return 1
@@ -208,7 +202,7 @@ create_node() {
     install -d -m 0750 -o root -g vless-rust "$NODES_DIR" || return 1
     staged=$(mktemp -d "$NODES_DIR/.create.XXXXXX") || return 1
     # init creates an independent UUID and keys, never edits an existing node.
-    if ! link=$("$CORE" init --config "$staged/config.json" --host "$host" --port "$port" --auth "$auth" --mode "$mode" "${options[@]}") ||
+    if ! link=$("$CORE" init --config "$staged/config.json" --host "$host" --port "$port" --auth mlkem768 --mode "$mode" "${options[@]}") ||
        ! "$CORE" check --config "$staged/config.json"; then rm -rf -- "$staged"; return 1; fi
     id=${link#vless://}; id=${id%%@*}; id=node-${id//-/}
     [[ "$id" =~ ^node-[0-9a-f]{32}$ ]] || { rm -rf -- "$staged"; fail '核心返回了无效节点 UUID。'; return 1; }

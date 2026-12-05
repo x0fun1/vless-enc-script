@@ -1,6 +1,6 @@
 # 独立 VLESS Encryption Rust 核心
 
-版本 **0.3.7**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
+版本 **0.3.8**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
 
 本项目尚未经过独立安全审计。普通 Encryption 基线和后续实验功能的验证范围分别记录于 [VALIDATION.md](VALIDATION.md)。Debian 13 上的 v0.3.1 systemd 三节点及 NVIDIA target smoke 已完成；临时节点已删除并恢复原 0.2.0 安装。长时间运行、移动网络、其他公网目标和完整 fingerprint parity 尚未验证；off-host 入站测试未做。
 
@@ -8,8 +8,8 @@ v0.3.6 增加服务端出站 TCP 拨号重试，首次重试等待 50 毫秒。M
 
 ## 已支持的范围
 
-- 普通 VLESS Encryption：`mlkem768x25519plus` 混合密钥交换。
-- X25519 / ML-KEM-768 认证，支持最多 8 层混合认证中继。
+- 普通 VLESS Encryption 使用 `mlkem768x25519plus` 协议的 ML-KEM-768 + X25519 混合密钥交换。
+- ML-KEM-768 认证，支持最多 8 层 ML-KEM 认证中继。
 - `native`、`xorpub`、`random` 外观；AES-256-GCM、ChaCha20-Poly1305。
 - 1-RTT、带防重放缓存的 0-RTT 会话恢复、nonce 溢出换钥。
 - TCP、普通 UDP、Mux TCP 和 XUDP 转发；IPv4、IPv6、域名目标。
@@ -17,7 +17,7 @@ v0.3.6 增加服务端出站 TCP 拨号重试，首次重试等待 50 毫秒。M
 - 有上限的连接、握手、Mux 子流、会话和防重放缓存；可复用的数据缓冲区。
 
 - 实验性 XTLS Vision + VLESS Encryption：TCP 直连模式，包含 VLESS Addons 帧、Continue / End / Direct 状态处理；支持单 TCP 与官方 Xray v26.11.9 测过的 Mux/XUDP 组合场景。直接 UDP 请求仍拒绝。
-- 实验性 REALITY + VLESS Encryption：TLS 1.3、X25519 / X25519MLKEM768 TLS 密钥交换、ClientHello AES-GCM 认证、Ed25519/HMAC-SHA512 证书证明、时间窗口与有界防重放缓存；可选 ML-DSA-65 额外证书证明。支持与 Vision 组合，管理器提供 X25519 / ML-KEM-768 Encryption 认证两种组合。
+- 实验性 REALITY + VLESS Encryption：TLS 1.3、X25519 / X25519MLKEM768 TLS 密钥交换、ClientHello AES-GCM 认证、Ed25519/HMAC-SHA512 证书证明、时间窗口与有界防重放缓存；可选 ML-DSA-65 额外证书证明。支持与 Vision 组合，Encryption 认证固定为 ML-KEM-768。
 - REALITY 会为已认证 ClientHello 临时连接配置的目标站，读取目标 ServerHello / CCS / 初始加密记录长度，并以目标协商参数塑形本地握手；之后 VLESS 应用流量仍转发到客户端请求的 destination。只在当前实现支持的完整 ServerHello、套件 / 群组与初始 TLS 1.3 flight 等限制内进行；ML-DSA-65 证书较大，可能超出目标记录长度。
 - 多节点管理：独立配置、独立 systemd 模板实例；安装后进入菜单，选择后才创建节点。
 
@@ -39,7 +39,7 @@ cargo build --release --locked
 
 `init` 创建新配置并输出客户端链接；已有文件会被拒绝覆盖。Linux 新文件权限为 `0600`。Windows 二进制名为 `vless-rust.exe`。首次先使用独立端口，并在服务器安全组与防火墙放行对应 TCP 端口。
 
-其他认证或外观：
+所有创建入口默认使用 ML-KEM-768 认证，也可显式设置并选择外观。
 
 ```bash
 ./target/release/vless-rust init --config rust.json --host YOUR_SERVER_IP --port 18443 --auth mlkem768 --mode random
@@ -47,14 +47,18 @@ cargo build --release --locked
 
 `keygen` 只输出两端的 Encryption 参数 JSON，不修改文件。配置和生成的链接均含连接凭据。
 
+核心仅接受 64 字节的 ML-KEM-768 认证 seed，包括多层中继中的每一层。`--auth x25519` 和包含 32 字节旧认证密钥的运行配置会报错。已有配置可通过 `configure --config FILE --host HOST --auth mlkem768 --rekey` 转换，客户端须导入输出的新链接。未指定 `--rekey` 的配置操作保留 ML-KEM 凭据。
+
+VLESS Encryption 保留 Xray 兼容的 ML-KEM-768 + X25519 混合临时密钥交换，REALITY 使用其协议所需的 X25519 密钥。独立 X25519 Encryption 认证已移除。
+
 ### 实验性 Reality
 
 ```bash
 ./target/release/vless-rust init --config reality-vision.json --host YOUR_SERVER_IP \
-  --port 18444 --reality --vision --auth x25519
+  --port 18444 --reality --vision --auth mlkem768
 ```
 
-`--reality` 的默认 SNI / 目标分别为 `www.nvidia.com` / `www.nvidia.com:443`，两者可以通过 `--server-name DOMAIN` 与 `--target HOST:PORT` 单独覆盖。程序随机生成 REALITY 私钥与 short ID、随机 SpiderX 路径，以及对应的公开 `pbk`；私钥不出现在链接中。`--mldsa65` 可选择性添加额外 ML-DSA-65 证明（默认关闭，随机生成 seed；链接 `pqv` 公钥由 seed 派生）。`--vision` 可与 `--reality` 组合，设置 `flow=xtls-rprx-vision`；`--auth x25519|mlkem768` 选择 VLESS Encryption 认证类型。`link` 重建相同凭据，`configure` 保留已有凭据；`capabilities` 报告可用能力。
+`--reality` 的默认 SNI / 目标分别为 `www.nvidia.com` / `www.nvidia.com:443`，两者可以通过 `--server-name DOMAIN` 与 `--target HOST:PORT` 单独覆盖。程序随机生成 REALITY 私钥与 short ID、随机 SpiderX 路径，以及对应的公开 `pbk`。`--mldsa65` 可选择性添加额外 ML-DSA-65 证明（默认关闭，随机生成 seed，链接 `pqv` 公钥由 seed 派生）。`--vision` 可与 `--reality` 组合，设置 `flow=xtls-rprx-vision`，VLESS Encryption 认证使用 ML-KEM-768。`link` 重建相同凭据，`configure` 默认保留已有凭据，`capabilities` 报告可用能力。
 
 普通 REALITY 配置例：
 
@@ -99,9 +103,9 @@ REALITY authenticated path currently depends on the configured target: it connec
 bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main/install.sh)
 ```
 
-可用 `--port`、`--host` 和 `--mode` 设置本次菜单会话中新节点的默认值；`--auth` 默认值只作用于普通类型 1，类型 2 / 3 的 VLESS Encryption 认证固定为 X25519 / ML-KEM-768。这些参数不直接创建节点或更改旧节点。脚本下载并校验 GitHub Actions 发布的同版本预编译二进制与部署包，安装核心、`venc`、IPv4 设置脚本和模板后进入菜单。服务器不需要 Rust/Cargo，也不编译源码。`--no-menu` 仅安装 / 更新。只有用户选择菜单 1 后，才生成独立 UUID、密钥、配置和客户端链接；不填写端口则随机选择 `10000–60000` 内未占用且未分配的 TCP 端口。
+可用 `--port`、`--host` 和 `--mode` 设置本次菜单会话中新节点的默认值，`--auth` 仅接受 `mlkem768`。脚本下载并校验 GitHub Actions 发布的同版本预编译二进制与部署包，安装核心、`venc`、IPv4 设置脚本和模板后进入菜单。服务器不需要 Rust/Cargo，也不编译源码。`--no-menu` 仅安装 / 更新。只有用户选择菜单 1 后，才生成独立 UUID、密钥、配置和客户端链接，不填写端口则随机选择 `10000–60000` 内未占用且未分配的 TCP 端口。
 
-菜单类型 1 是普通 Encryption；类型 2 / 3 分别为 REALITY + Vision 的 X25519 / ML-KEM-768 Encryption 认证，ML-DSA-65 可在创建时额外选择开启（默认关闭）。 SNI / 目标默认 `www.nvidia.com` / `www.nvidia.com:443`，可以分别自定义。公网地址自动检测，UUID 和密钥自动生成。创建第二个节点不会更改第一个节点。可直接运行 `sudo venc` 管理：1 创建、2 删除指定节点、3 显示指定或全部节点、4 停止指定节点、5 卸载全部、6 启动指定节点、7 重启所有运行中的节点核心、8 查看指定节点日志、9 查看指定节点状态、10 更新脚本并迁移旧节点、11 设置 IPv4 优先（保留 IPv6）、0 退出。选项 7 会先列出正在运行的节点并要求确认，已停止节点不会被启动。选择 10 后也需确认；它会执行最新版安装器，更新核心和菜单，并自动迁移旧版单节点（若存在）。
+菜单类型 1 是普通 Encryption，类型 2 为 REALITY + Vision，两类均使用 ML-KEM-768 + X25519 混合密钥交换和 ML-KEM-768 Encryption 认证。ML-DSA-65 可在类型 2 创建时额外选择开启（默认关闭）。SNI / 目标默认 `www.nvidia.com` / `www.nvidia.com:443`，可以分别自定义。公网地址自动检测，UUID 和密钥自动生成。可直接运行 `sudo venc` 管理节点。主菜单的 1 创建、2 删除指定节点、3 显示指定或全部节点、4 停止指定节点、5 卸载全部、6 启动指定节点、7 重启所有运行中的节点核心、8 查看指定节点日志、9 查看指定节点状态、10 更新脚本并迁移旧节点、11 设置 IPv4 优先（保留 IPv6）、0 退出。选项 7 会先列出正在运行的节点并要求确认。选项 10 确认后会执行最新版安装器。安装器在更新前检查全部配置，旧 X25519 认证须先通过原核心显式 `configure --rekey` 转换并更新客户端链接，再执行升级。
 
 菜单及其他交互提示在 20 秒内没有完成输入时会自动退出，释放管理锁。可用 `VENC_INPUT_TIMEOUT_SECONDS` 调整等待秒数；只接受正整数，其他值回退到 20 秒。
 
@@ -132,7 +136,7 @@ systemctl restart vless-rust@node-<ID>
 
 旧版单节点和所有模板实例统一写入 `vless-rust` 日志命名空间。安装器为此命名空间启用持久存储，并配置 journald 的 `MaxRetentionSec=25h` 与 `MaxFileSec=1h`。项目 timer 每小时轮转并清理超过 25 小时的归档日志，重启后会补跑错过的日历任务。清理服务依赖命名空间 journald，并只对该命名空间的日志目录开放写权限。多留一个小时用于 journal 文件边界，日志至少滚动保留一天，通常约 25–26 小时，不会在某个整点清空当天日志。策略只应用于 vless-rust 节点，不改变主机其他服务的日志设置；空间不足或高日志量触发 journald 空间上限时，实际时长仍可能缩短。
 
-不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.7` release 下载二进制、部署包和 SHA-256 文件。
+不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.8` release 下载二进制、部署包和 SHA-256 文件。
 
 ## 从现有普通节点迁移
 

@@ -1,5 +1,7 @@
 """Convert this repository's plain Xray node to an independent Rust config."""
 import argparse
+import base64
+import binascii
 import json
 import os
 import pathlib
@@ -24,6 +26,19 @@ def convert(value, listen=None):
     settings = inbound["settings"]
     if set(settings) - {"clients", "users", "decryption", "flow"}:
         raise ValueError("Unsupported VLESS settings")
+    decryption = settings.get("decryption")
+    if not isinstance(decryption, str):
+        raise ValueError("ML-KEM-768 decryption is required")
+    fields = decryption.split(".")
+    if not 4 <= len(fields) <= 11 or fields[0] != "mlkem768x25519plus":
+        raise ValueError("Only ML-KEM-768 authentication with up to eight relays is supported")
+    for field in fields[3:]:
+        try:
+            seed = base64.b64decode(field + "=" * (-len(field) % 4), altchars=b"-_", validate=True)
+        except (ValueError, binascii.Error) as error:
+            raise ValueError("Invalid ML-KEM-768 authentication key encoding") from error
+        if len(seed) != 64:
+            raise ValueError("Only ML-KEM-768 authentication seeds (64 bytes) are supported. Convert old X25519 nodes before importing")
     default_flow = settings.get("flow", "") or ""
     if default_flow not in ("", "xtls-rprx-vision"):
         raise ValueError("Unsupported VLESS flow")
@@ -45,7 +60,7 @@ def convert(value, listen=None):
         raise ValueError("Custom outbound socket settings require manual migration")
     host = inbound.get("listen", "::")
     address = f"[{host}]:{inbound['port']}" if ":" in host else f"{host}:{inbound['port']}"
-    return {"listen": listen or address, "users": [u["id"] for u in users], "decryption": settings["decryption"], "vision": flows[0] == "xtls-rprx-vision"}
+    return {"listen": listen or address, "users": [u["id"] for u in users], "decryption": decryption, "vision": flows[0] == "xtls-rprx-vision"}
 
 def main():
     p = argparse.ArgumentParser()

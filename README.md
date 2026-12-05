@@ -2,9 +2,11 @@
 
 独立 Rust 实现的 VLESS Encryption 核心，协议参照 Xray-core `v26.11.9`。支持 TCP、UDP、Mux、XUDP；另提供**实验性的 XTLS Vision（直连 TCP）**和 **REALITY + VLESS Encryption**，REALITY 可选 ML-DSA-65 证书证明。不启动或嵌入 Go Xray。客户端必须支持 VLESS Encryption 的 `encryption` 参数。
 
-当前版本为 **0.3.7**。普通 TCP 和 Mux TCP 的首次出站拨号失败后，服务端等待 50 毫秒再重试。所有节点共享独立的 systemd 日志命名空间，安装器设置约 24 小时滚动保留。
+当前版本为 **0.3.8**。普通 TCP 和 Mux TCP 的首次出站拨号失败后，服务端等待 50 毫秒再重试。所有节点共享独立的 systemd 日志命名空间，安装器设置约 24 小时滚动保留。
 
-> 当前公开菜单提供三类节点：普通 Encryption、REALITY + Vision（X25519 Encryption 认证）、REALITY + Vision（ML-KEM-768 Encryption 认证）。后两类均可选择启用额外 ML-DSA-65 证明（默认关闭）。组合已在 Windows localhost 对 Xray-core v26.11.9 完成 30 个官方客户端变体互通，并在 Debian 13 上通过 30 组组合互通及三种 systemd 节点访问 `www.nvidia.com`。ML-DSA-65 另覆盖正确 / 错误验证密钥。Vision 日志只观测到 downlink Direct 转换，uplink Direct 与完整 TLS 指纹等价并未证明。REALITY 仅在已测 TLS 目标形态下复刻 ServerHello / 初始记录特征，不是完整指纹等价、抗探测保证或安全审计。ML-DSA-65 大证书可能导致部分目标的记录长度无法匹配。其他公网目标、长时运行和独立安全审计仍待验证。
+> 菜单提供两类节点，均使用 ML-KEM-768 + X25519 混合密钥交换，Encryption 认证固定为 ML-KEM-768。类型 1 为普通 Encryption，类型 2 为 REALITY + Vision，后者可选择额外 ML-DSA-65 证明（默认关闭）。历史版本已在 Windows localhost 对 Xray-core v26.11.9 完成 30 个官方客户端变体互通，并在 Debian 13 上通过 30 组组合互通及三种 systemd 节点访问 `www.nvidia.com`。ML-DSA-65 另覆盖正确 / 错误验证密钥。Vision 日志只观测到 downlink Direct 转换，uplink Direct 与完整 TLS 指纹等价并未证明。REALITY 仅在已测 TLS 目标形态下复刻 ServerHello / 初始记录特征，不是完整指纹等价、抗探测保证或安全审计。ML-DSA-65 大证书可能导致部分目标的记录长度无法匹配。其他公网目标、长时运行和独立安全审计仍待验证。
+
+独立 X25519 Encryption 认证已移除。保留的混合密钥交换遵循 Xray 的 `mlkem768x25519plus` 协议。REALITY 按自身协议使用 X25519 密钥。
 
 ## 一条命令安装，菜单中创建节点
 
@@ -17,7 +19,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 脚本下载对应架构的预编译核心和同版本部署包，校验 SHA-256，安装核心、服务模板、`venc` 和 IPv4 设置脚本，随后进入菜单。**安装本身不生成节点、UUID、密钥或客户端链接，也不会覆盖已有节点。** 服务器不需要 Rust/Cargo，不进行编译。
 
 ```text
-VLESS+ENC 多节点管理 v0.3.7
+VLESS+ENC 多节点管理 v0.3.8
 1. 创建节点
 2. 删除指定节点
 3. 显示节点信息
@@ -32,15 +34,16 @@ VLESS+ENC 多节点管理 v0.3.7
 0. 退出
 ```
 
-- `1`：VLESS + Encryption，无 Reality；回车默认选择此类型。
-- `2`：VLESS + Encryption + Reality + XTLS Vision，X25519 Encryption 认证。
-- `3`：VLESS + Encryption + Reality + XTLS Vision，ML-KEM-768 Encryption 认证。
+- `1` 使用 VLESS + Encryption，回车默认选择此类型。
+- `2` 使用 VLESS + Encryption + Reality + XTLS Vision。
+
+两种节点均使用 ML-KEM-768 + X25519 混合密钥交换，Encryption 认证固定为 ML-KEM-768。
 
 菜单 **11** 会在使用 glibc 的 Linux 系统中设置 IPv4 优先级，同时保留 IPv6。脚本备份并保留原有 `gai.conf` precedence 规则，也支持通过 `sudo /usr/local/bin/prefer-ipv4 restore` 恢复。
 
-类型 2 / 3 可选择添加 ML-DSA-65 额外证书证明（默认关闭；启用时随机生成 seed，链接中的 `pqv` 公钥由 seed 派生）。TLS 的 REALITY 密钥、short ID、SpiderX 路径均由核心随机生成；公开 `pbk` 是随机生成私钥对应的 X25519 公钥，私钥不会放进链接。
+类型 2 可选择添加 ML-DSA-65 额外证书证明（默认关闭，启用时随机生成 seed，链接中的 `pqv` 公钥由 seed 派生）。TLS 的 REALITY 密钥、short ID、SpiderX 路径均由核心随机生成。公开 `pbk` 是随机生成私钥对应的 X25519 公钥。
 
-类型 2 / 3 的 SNI 默认 `www.nvidia.com`，目标默认 `www.nvidia.com:443`；两项可单独输入自定义值。目标必须能从服务器访问且符合 REALITY TLS 1.3 探测支持范围。
+类型 2 的 SNI 默认 `www.nvidia.com`，目标默认 `www.nvidia.com:443`，两项可单独输入自定义值。目标必须能从服务器访问且符合 REALITY TLS 1.3 探测支持范围。
 
 每次创建都是**独立节点、独立配置和独立 systemd 服务**。旧节点的端口、UUID、密钥、链接和运行状态保持不变。启动失败只撤销新节点。停止的节点仍保留其端口分配；要释放分配，请删除该节点。
 
@@ -50,11 +53,11 @@ VLESS+ENC 多节点管理 v0.3.7
 sudo venc
 ```
 
-安装参数 `--port`、`--host`、`--mode` 作为本次菜单会话中新节点的默认值；`--auth` 默认值只作用于普通类型 1（x25519 / mlkem768），Reality + Vision 类型 2 / 3 固定选择各自标示的认证模式。它们不会直接创建节点或改变旧节点。
+安装参数 `--port`、`--host`、`--mode` 用于本次菜单会话中新节点的默认值。所有节点固定使用 ML-KEM-768 认证，`--auth` 仅接受 `mlkem768`。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main/install.sh) \
-  --host YOUR_SERVER_IP --port 18443 --auth x25519 --mode native
+  --host YOUR_SERVER_IP --port 18443 --auth mlkem768 --mode native
 ```
 
 外观 `--mode` 支持 `native` / `xorpub` / `random`。仅安装或更新、不进入菜单：加 `--no-menu`。没有交互输入时，安装后展示菜单并退出，不会自动创建节点。
@@ -70,6 +73,17 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 菜单 **3** 可查看指定节点，回车查看全部；链接从当前配置重新生成，不依赖历史终端输出。菜单 **2 / 4 / 6 / 8 / 9** 操作所选节点；**7** 会重启所有当前运行中的节点核心，确认后才执行，已停止的节点保持停止状态。**5** 才卸载全部节点，并恢复由本脚本设置的 IPv4 策略。
 
 菜单标题显示当前运行的脚本版本。选择 **10** 时，脚本从项目主分支下载安装入口，在确认前显示当前脚本版本、GitHub 可安装版本和对比结果。输入 `y` 后更新核心和管理菜单，并检查是否需要迁移旧版单节点。
+
+已有独立 X25519 认证节点需要先转换为 ML-KEM-768。安装器会在替换核心和重启节点前检查全部配置，发现旧认证时会给出配置路径和转换命令。可用已安装的旧核心执行以下操作，`--rekey` 会生成新的 Encryption 密钥并输出新链接，UUID、端口和 REALITY 设置继续沿用原配置。
+
+```bash
+sudo /usr/local/bin/vless-rust configure \
+  --config '/usr/local/etc/vless-rust/nodes/node-<ID>/config.json' \
+  --host YOUR_SERVER_IP --auth mlkem768 --rekey
+sudo systemctl restart 'vless-rust@node-<ID>'
+```
+
+将输出的新链接重新导入客户端，再执行升级。旧版单节点的配置路径为 `/usr/local/etc/vless-rust/config.json`，服务名为 `vless-rust`。新核心也支持显式 `configure --rekey` 转换旧配置。
 
 旧版 `/usr/local/etc/vless-rust/config.json` 节点会显示为 `legacy`，在迁移前继续使用原 `vless-rust.service`、原地址和原凭据；不会被创建新节点覆盖。选择 **10** 更新后，脚本会将旧配置迁入独立节点目录，保留 UUID、端口、Encryption/Reality 凭据及原启停状态，并切换到模板服务。迁移校验或启动失败时会尝试恢复旧服务和配置；若旧节点缺少公网地址，会提示输入以重建分享链接。
 

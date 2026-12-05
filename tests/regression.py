@@ -95,7 +95,7 @@ elif kind == "core":
     path = pathlib.Path(options["--config"])
     if command == "init":
         if path.exists(): sys.exit(2)
-        config = {"listen": "[::]:" + options["--port"], "users": [str(uuid.uuid4())], "decryption": str(uuid.uuid4()), "reality": "--reality" in args, "vision": "--vision" in args, "auth": options.get("--auth", "x25519"), "server_name": options.get("--server-name", "www.nvidia.com"), "target": options.get("--target", "www.nvidia.com:443")}
+        config = {"listen": "[::]:" + options["--port"], "users": [str(uuid.uuid4())], "decryption": str(uuid.uuid4()), "reality": "--reality" in args, "vision": "--vision" in args, "auth": options.get("--auth", "mlkem768"), "server_name": options.get("--server-name", "www.nvidia.com"), "target": options.get("--target", "www.nvidia.com:443")}
         if "--mldsa65" in args: config["reality_mldsa65_seed"] = "seed"
         path.write_text(json.dumps(config))
     else: config = json.loads(path.read_text())
@@ -116,11 +116,11 @@ class DeploymentInstallerTests(unittest.TestCase):
     def test_help_describes_menu_first_and_reality_limits(self):
         result = self.run_installer("--help")
         self.assertEqual(result.returncode, 0, result.stderr)
-        for text in ("VLESS Encryption Rust installer", "--no-menu", "No node or client link is created", "experimental REALITY + XTLS Vision", "Target-derived TLS shaping is limited", "ML-KEM-768-authenticated"):
+        for text in ("VLESS Encryption Rust installer", "--no-menu", "No node or client link is created", "experimental REALITY + XTLS Vision", "Target-derived TLS shaping is limited", "ML-KEM-768-authenticated", "ML-KEM-768 + X25519 hybrid key exchange"):
             self.assertIn(text, result.stdout)
 
     def test_invalid_arguments_fail_before_host_checks(self):
-        for args in (("--port", "0"), ("--port", "65536"), ("--auth", "invalid"), ("--mode", "invalid"), ("--unknown",), ("--host", "a/b")):
+        for args in (("--port", "0"), ("--port", "65536"), ("--auth", "invalid"), ("--auth", "x25519"), ("--mode", "invalid"), ("--unknown",), ("--host", "a/b")):
             with self.subTest(args=args):
                 result = self.run_installer(*args)
                 self.assertNotEqual(result.returncode, 0)
@@ -242,8 +242,9 @@ class ManagerTests(unittest.TestCase):
         self.assertIn("7. 重启核心（所有运行中的节点）", result.stdout)
         self.assertIn("10. 更新脚本并迁移旧版节点", result.stdout)
         self.assertIn("11. 设置 IPv4 优先（保留 IPv6）", result.stdout)
-        self.assertIn("Reality + XTLS Vision（实验性，X25519）", result.stdout)
-        self.assertIn("Reality + XTLS Vision（实验性，ML-KEM-768）", result.stdout)
+        self.assertIn("1. VLESS + Encryption（ML-KEM-768 + X25519）", result.stdout)
+        self.assertIn("2. VLESS + Encryption + Reality + XTLS Vision（实验性，ML-KEM-768 + X25519）", result.stdout)
+        self.assertNotIn("（实验性，X25519）", result.stdout)
         self.assertEqual(self.configs(), {})
         self.assertFalse(self.calls())
 
@@ -339,7 +340,7 @@ class ManagerTests(unittest.TestCase):
                 self.assertRegex(call[-1], r"^vless-rust@node-[0-9a-f]{32}$")
 
     def test_mldsa65_remains_an_explicit_opt_in_for_reality_vision_nodes(self):
-        result = self.run_menu("1\n3\n18445\nexample.com\norigin.example.net:443\ny\n0\n")
+        result = self.run_menu("1\n2\n18445\nexample.com\norigin.example.net:443\ny\n0\n")
         configs = [json.loads(content) for content in self.configs().values()]
         self.assertEqual(len(configs), 1)
         self.assertTrue(configs[0]["reality"])
@@ -351,24 +352,25 @@ class ManagerTests(unittest.TestCase):
         self.assertIn("flow=xtls-rprx-vision", result.stdout)
         self.assertIn("pqv=verify-key", result.stdout)
 
-    def test_reality_vision_x25519_defaults_and_mldsa_disabled(self):
-        self.run_menu("1\n2\n18446\n\n\n\n0\n")
+    def test_reality_vision_mlkem_defaults_and_mldsa_disabled(self):
+        self.run_menu("1\n2\n18446\n\n\n\n0\n", VENC_DEFAULT_AUTH="x25519")
         configs = [json.loads(content) for content in self.configs().values()]
         self.assertEqual(len(configs), 1)
         self.assertTrue(configs[0]["reality"])
         self.assertTrue(configs[0]["vision"])
-        self.assertEqual(configs[0]["auth"], "x25519")
+        self.assertEqual(configs[0]["auth"], "mlkem768")
         self.assertEqual(configs[0]["server_name"], "www.nvidia.com")
         self.assertEqual(configs[0]["target"], "www.nvidia.com:443")
         self.assertNotIn("reality_mldsa65_seed", configs[0])
 
     def test_random_port_uuid_keys_and_blank_type(self):
-        self.run_menu("1\n\n\n1\n\n\n0\n")
+        self.run_menu("1\n\n\n1\n\n\n0\n", VENC_DEFAULT_AUTH="x25519")
         configs = [json.loads(b) for b in self.configs().values()]
         self.assertEqual(len(configs), 2)
         for field in ("listen", "users", "decryption"):
             self.assertNotEqual(configs[0][field], configs[1][field])
         self.assertTrue(all(10000 <= int(c["listen"].rsplit(":", 1)[1]) <= 60000 for c in configs))
+        self.assertTrue(all(c["auth"] == "mlkem768" for c in configs))
 
     def test_stopped_node_reserves_port_and_invalid_inputs_do_not_modify(self):
         self.run_menu("1\n1\n18443\n4\n1\n0\n")

@@ -62,19 +62,22 @@ class Regression(unittest.TestCase):
             self.assertEqual(path.read_text(), "original")
 
     def test_link_reconstructs_existing_credentials(self):
-        for auth in ("x25519", "mlkem768"):
-            for appearance in ("native", "xorpub", "random"):
-                with self.subTest(auth=auth, mode=appearance), tempfile.TemporaryDirectory() as directory:
-                    path = pathlib.Path(directory) / "config.json"
-                    keys = json.loads(subprocess.check_output([str(RUST), "keygen", "--auth", auth, "--mode", appearance], text=True, creationflags=CREATE_FLAGS))
-                    value = self.config(18443)
-                    value["decryption"] = keys["decryption"]
-                    path.write_text(json.dumps(value))
-                    before = path.read_bytes()
-                    link = subprocess.check_output([str(RUST), "link", "--config", str(path), "--host", "2001:db8::1"], text=True, creationflags=CREATE_FLAGS).strip()
-                    self.assertIn(f"encryption={keys['encryption']}", link)
-                    self.assertIn("@[2001:db8::1]:18443?", link)
-                    self.assertEqual(before, path.read_bytes())
+        for appearance in ("native", "xorpub", "random"):
+            with self.subTest(mode=appearance), tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory) / "config.json"
+                keys = json.loads(subprocess.check_output([str(RUST), "keygen", "--mode", appearance], text=True, creationflags=CREATE_FLAGS))
+                secret = keys["decryption"].split(".")[3]
+                public = keys["encryption"].split(".")[3]
+                self.assertEqual(len(base64.urlsafe_b64decode(secret + "=" * (-len(secret) % 4))), 64)
+                self.assertEqual(len(base64.urlsafe_b64decode(public + "=" * (-len(public) % 4))), 1184)
+                value = self.config(18443)
+                value["decryption"] = keys["decryption"]
+                path.write_text(json.dumps(value))
+                before = path.read_bytes()
+                link = subprocess.check_output([str(RUST), "link", "--config", str(path), "--host", "2001:db8::1"], text=True, creationflags=CREATE_FLAGS).strip()
+                self.assertIn(f"encryption={keys['encryption']}", link)
+                self.assertIn("@[2001:db8::1]:18443?", link)
+                self.assertEqual(before, path.read_bytes())
 
     @unittest.skipIf(os.name == "nt", "Unix configuration ownership and permissions")
     def test_configure_preserves_service_group_read_access(self):
@@ -211,13 +214,13 @@ class Regression(unittest.TestCase):
             self.assertNotIn("pqv", urllib.parse.parse_qs(urllib.parse.urlsplit(link).query))
             self.assertEqual(disabled["reality"]["private_key"], original_reality["private_key"])
 
-    def test_reality_vision_combinations_use_requested_encryption_auth_and_defaults(self):
+    def test_reality_vision_uses_mlkem_authentication_by_default_and_explicitly(self):
         spider_paths = []
-        for auth in ("x25519", "mlkem768"):
-            with self.subTest(auth=auth), tempfile.TemporaryDirectory() as directory:
+        for auth_options in ([], ["--auth", "mlkem768"]):
+            with self.subTest(auth_options=auth_options), tempfile.TemporaryDirectory() as directory:
                 path = pathlib.Path(directory) / "config.json"
                 link = subprocess.check_output(
-                    [str(RUST), "init", "--config", str(path), "--host", "example.com", "--reality", "--vision", "--auth", auth],
+                    [str(RUST), "init", "--config", str(path), "--host", "example.com", "--reality", "--vision", *auth_options],
                     text=True,
                     creationflags=CREATE_FLAGS,
                 ).strip()
@@ -233,7 +236,7 @@ class Regression(unittest.TestCase):
                 self.assertNotIn("pqv", query)
                 encoded_secret = config["decryption"].split(".")[3]
                 decoded_secret = base64.urlsafe_b64decode(encoded_secret + "=" * (-len(encoded_secret) % 4))
-                self.assertEqual(len(decoded_secret), 32 if auth == "x25519" else 64)
+                self.assertEqual(len(decoded_secret), 64)
                 subprocess.check_call([str(RUST), "check", "--config", str(path)], stdout=subprocess.DEVNULL, creationflags=CREATE_FLAGS)
         self.assertEqual(len(set(spider_paths)), 2)
 
@@ -244,14 +247,85 @@ class Regression(unittest.TestCase):
             value = self.config(443)
             value["decryption"] = keys["decryption"]
             path.write_text(json.dumps(value))
-            result = subprocess.run([str(RUST), "configure", "--config", str(path), "--host", "example.com", "--auth", "x25519"], capture_output=True, text=True, creationflags=CREATE_FLAGS)
+            result = subprocess.run([str(RUST), "configure", "--config", str(path), "--host", "example.com", "--mode", "random"], capture_output=True, text=True, creationflags=CREATE_FLAGS)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(json.loads(path.read_text())["decryption"], keys["decryption"])
-            link = subprocess.check_output([str(RUST), "configure", "--config", str(path), "--host", "example.com", "--listen-host", "127.0.0.1", "--port", "18443", "--uuid", str(uuid.uuid4()), "--auth", "x25519", "--mode", "random", "--rekey"], text=True, creationflags=CREATE_FLAGS)
+            link = subprocess.check_output([str(RUST), "configure", "--config", str(path), "--host", "example.com", "--listen-host", "127.0.0.1", "--port", "18443", "--uuid", str(uuid.uuid4()), "--auth", "mlkem768", "--mode", "random", "--rekey"], text=True, creationflags=CREATE_FLAGS)
             updated = json.loads(path.read_text())
             self.assertEqual(updated["listen"], "127.0.0.1:18443")
             self.assertNotEqual(updated["decryption"], keys["decryption"])
             self.assertIn("mlkem768x25519plus.random.0rtt.", link)
+
+    def test_x25519_authentication_options_are_rejected_without_writing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "node.json"
+            path.write_text(json.dumps(self.config(18443)))
+            before = path.read_bytes()
+            for args in (
+                ["keygen"],
+                ["init", "--config", str(path), "--host", "example.com"],
+                ["configure", "--config", str(path), "--host", "example.com", "--rekey"],
+            ):
+                with self.subTest(command=args[0]):
+                    result = subprocess.run([str(RUST), *args, "--auth", "x25519"], capture_output=True, text=True, creationflags=CREATE_FLAGS)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("only ML-KEM-768 authentication", result.stderr)
+                    self.assertEqual(path.read_bytes(), before)
+
+    def test_legacy_x25519_nodes_require_explicit_rekey_to_mlkem(self):
+        for appearance in ("native", "xorpub", "random"):
+            with self.subTest(mode=appearance), tempfile.TemporaryDirectory() as directory:
+                path = pathlib.Path(directory) / "node.json"
+                subprocess.check_call(
+                    [str(RUST), "init", "--config", str(path), "--host", "example.com", "--mode", appearance, "--reality", "--vision", "--mldsa65"],
+                    stdout=subprocess.DEVNULL, creationflags=CREATE_FLAGS,
+                )
+                original = json.loads(path.read_text())
+                legacy_key = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")
+                original["decryption"] = f"mlkem768x25519plus.{appearance}.600s.{legacy_key}"
+                path.write_text(json.dumps(original))
+                before = path.read_bytes()
+                for args in (
+                    ["check"], ["run"], ["link", "--host", "example.com"],
+                    ["configure", "--host", "example.com", "--auth", "mlkem768"],
+                ):
+                    result = subprocess.run([str(RUST), *args, "--config", str(path)], capture_output=True, text=True, creationflags=CREATE_FLAGS, timeout=5)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("X25519-only authentication is no longer supported", result.stderr)
+                    self.assertNotIn(legacy_key, result.stderr)
+                    self.assertEqual(path.read_bytes(), before)
+                invalid = subprocess.run(
+                    [str(RUST), "configure", "--config", str(path), "--host", "example.com", "--rekey", "--port", "0"],
+                    capture_output=True, text=True, creationflags=CREATE_FLAGS,
+                )
+                self.assertNotEqual(invalid.returncode, 0)
+                self.assertEqual(path.read_bytes(), before)
+                link = subprocess.check_output(
+                    [str(RUST), "configure", "--config", str(path), "--host", "example.com", "--rekey"],
+                    text=True, creationflags=CREATE_FLAGS,
+                ).strip()
+                updated = json.loads(path.read_text())
+                new_key = updated.pop("decryption")
+                self.assertEqual(updated, {k: v for k, v in original.items() if k != "decryption"})
+                self.assertTrue(new_key.startswith(f"mlkem768x25519plus.{appearance}.600s."))
+                secret = new_key.split(".")[3]
+                self.assertEqual(len(base64.urlsafe_b64decode(secret + "=" * (-len(secret) % 4))), 64)
+                rebuilt = subprocess.check_output([str(RUST), "link", "--config", str(path), "--host", "example.com"], text=True, creationflags=CREATE_FLAGS).strip()
+                self.assertEqual(link, rebuilt)
+
+    def test_mixed_authentication_relays_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "node.json"
+            mlkem_key = self.keys["decryption"].split(".")[3]
+            legacy_key = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")
+            for relay_keys in ((legacy_key, mlkem_key), (mlkem_key, legacy_key)):
+                with self.subTest(legacy_first=relay_keys[0] == legacy_key):
+                    config = self.config(18443)
+                    config["decryption"] = "mlkem768x25519plus.native.600s." + ".".join(relay_keys)
+                    path.write_text(json.dumps(config))
+                    result = subprocess.run([str(RUST), "check", "--config", str(path)], capture_output=True, text=True, creationflags=CREATE_FLAGS)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("X25519-only authentication is no longer supported", result.stderr)
 
     def test_migration_preserves_credentials_and_rejects_extensions(self):
         uid = str(uuid.uuid4())
@@ -264,16 +338,26 @@ class Regression(unittest.TestCase):
         vision_value["inbounds"][0]["settings"]["users"][0]["flow"] = "xtls-rprx-vision"
         migrated_vision = convert(vision_value)
         self.assertTrue(migrated_vision["vision"])
-        for mutation in ("reality", "unsupported-flow", "routing"):
+        for mutation in ("reality", "unsupported-flow", "routing", "x25519"):
             altered = json.loads(json.dumps(value))
             if mutation == "reality":
                 altered["inbounds"][0]["streamSettings"]["security"] = "reality"
             elif mutation == "unsupported-flow":
                 altered["inbounds"][0]["settings"]["users"][0]["flow"] = "unsupported-flow"
+            elif mutation == "x25519":
+                key = base64.urlsafe_b64encode(os.urandom(32)).decode().rstrip("=")
+                altered["inbounds"][0]["settings"]["decryption"] = f"mlkem768x25519plus.native.600s.{key}"
             else:
                 altered["routing"] = {"rules": []}
             with self.assertRaises(ValueError):
                 convert(altered)
+            with tempfile.TemporaryDirectory() as directory:
+                source = pathlib.Path(directory) / "xray.json"
+                target = pathlib.Path(directory) / "rust.json"
+                source.write_text(json.dumps(altered))
+                result = subprocess.run([str(RUST), "import-xray", "--input", str(source), "--output", str(target)], capture_output=True, text=True, creationflags=CREATE_FLAGS)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(target.exists())
 
     def test_handshake_timeout_and_connection_limit(self):
         with tempfile.TemporaryDirectory() as directory:

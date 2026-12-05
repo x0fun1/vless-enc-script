@@ -63,8 +63,12 @@ impl EncryptionConfig {
                     .context("invalid private key encoding")?,
             );
             ensure!(
-                key.len() == 32 || key.len() == 64,
-                "authentication keys must be X25519 (32 bytes) or ML-KEM-768 seed (64 bytes); custom padding is not supported"
+                key.len() != 32,
+                "X25519-only authentication is no longer supported; convert with configure --auth mlkem768 --rekey and update client links before upgrading"
+            );
+            ensure!(
+                key.len() == 64,
+                "authentication keys must be ML-KEM-768 seeds (64 bytes); custom padding is not supported"
             );
             keys.push(key);
         }
@@ -135,10 +139,16 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn load(path: &Path) -> Result<Self> {
+    // Explicit rekeying may read retired authentication keys. Validate the
+    // resulting configuration before committing it or using it as a node.
+    pub fn read(path: &Path) -> Result<Self> {
         let bytes = read_file(path)?;
-        let config: Self = serde_json::from_slice(&bytes)
-            .context("parse configuration (use the Rust configuration schema)")?;
+        serde_json::from_slice(&bytes)
+            .context("parse configuration (use the Rust configuration schema)")
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let config = Self::read(path)?;
         config.validate()?;
         Ok(config)
     }

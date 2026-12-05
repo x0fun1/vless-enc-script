@@ -153,3 +153,21 @@ v0.3.4 部署时，日志保留 oneshot 服务未能启动，安装器因此回�
 - 23 项安装与菜单回归通过，覆盖菜单标题、确认更新前的版本比较、下载失败、取消、无输入超时及旧节点迁移。
 - 47 项 Rust 测试通过，格式检查、严格 Clippy 和 locked release 构建通过。构建产物报告版本 `0.3.7`。
 - 16 项 CLI 回归通过，Unix 文件属组和权限用例在 Windows 跳过。
+
+## 2026-12-05 ML-KEM-768 + X25519 混合加密候选（Windows，未发布）
+
+本轮在 v0.3.7 基线上移除独立 X25519 Encryption 认证，菜单、CLI 和配置仅接受 ML-KEM-768 认证。菜单展示完整的 ML-KEM-768 + X25519 混合密钥交换名称，VLESS Encryption 混合临时密钥交换及 REALITY 的 X25519 协议密钥用于 Xray 互通。
+
+- 47 项 Rust 测试、格式检查、严格 Clippy、locked release 构建通过。
+- 23 项部署 / 菜单回归通过。19 项 CLI 回归通过，另 1 项 Unix 文件属组和权限用例在 Windows 跳过。覆盖旧 X25519 配置拒绝、混合认证中继拒绝、显式 ML-KEM 换钥转换和失败时保留配置。
+- 隔离目录中使用真实构建的核心执行 `venc`，普通 Encryption 与 REALITY + Vision 创建入口均生成 64 字节 ML-KEM 认证 seed。
+- 官方 Xray v26.11.9 客户端的 40 组 localhost 互通通过，包括普通 Encryption 15 组、八层 ML-KEM 认证中继 6 组、REALITY + Vision 15 组，以及可选 ML-DSA-65 的 native / random 各 2 组。ML-DSA 用例验证正确公钥连接及错误公钥拒绝。记录位于已忽略的 `.build/interop/`。
+- 本轮 Windows release 二进制 SHA-256 为 `a76692fd591f567df5af459ed33d1998f34d8207b577a2b606c14901035852f4`。该候选验证时尚未执行 Linux/systemd 实机升级，候选当时尚未推送或发布。
+
+## 2026-12-05 v0.3.8 发布前检查（Windows）
+
+- 核心、两层安装器和菜单版本统一为 `0.3.8`，保留 ML-KEM-768 + X25519 混合密钥交换，移除独立 X25519 Encryption 认证。
+- 47 项 Rust 测试、格式检查、严格 Clippy 和 locked release 构建通过。
+- 23 项部署 / 菜单回归与 19 项 CLI 回归通过，另 1 项 Unix 文件属组和权限测试在 Windows 跳过。
+- 最终 `0.3.8` 二进制通过官方 Xray v26.11.9 的 3 组 quick 互通，包括普通 Encryption 1 组及 REALITY + Vision 的 Mux 关闭 / 开启 2 组。功能候选的 40 组完整矩阵记录见上一节。
+- Windows release 二进制 SHA-256 为 `887e46135f6bf99fc8603fda8ba6ce7707e377efa597958ba07157332a319305`。本轮未执行 Linux/systemd 实机升级，Linux 两架构构建与 CI 检查由发布工作流执行。
