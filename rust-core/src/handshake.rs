@@ -3,6 +3,7 @@
 use crate::{
     config::{Appearance, EncryptionConfig, Limits},
     crypto::{Aead, Algorithm, HeaderMask, header_mask},
+    expiring::ExpiringCache,
     record::{Reader, Writer},
 };
 use anyhow::{Context, Result, ensure};
@@ -13,7 +14,7 @@ use ml_kem::{
 };
 use rand::{RngCore, rngs::OsRng};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fmt,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -55,7 +56,6 @@ struct AuthKey {
 
 struct Session {
     pfs: Zeroizing<[u8; 64]>,
-    expires: Instant,
     seen: HashSet<[u8; 32]>,
 }
 
@@ -65,7 +65,7 @@ pub struct Server {
     appearance: Appearance,
     lifetime: u16,
     limits: Limits,
-    sessions: Mutex<HashMap<[u8; 16], Session>>,
+    sessions: Mutex<ExpiringCache<[u8; 16], Session>>,
 }
 
 impl Server {
@@ -84,13 +84,17 @@ impl Server {
             });
         }
         let relays_length = keys.len() * (AUTH_CIPHERTEXT_BYTES + 32) - 32;
+        let sessions = ExpiringCache::new(
+            limits.max_sessions,
+            Duration::from_secs(config.lifetime.into()),
+        );
         Ok(Self {
             keys,
             relays_length,
             appearance: config.appearance,
             lifetime: config.lifetime,
             limits,
-            sessions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(sessions),
         })
     }
 
@@ -98,31 +102,25 @@ impl Server {
         self.sessions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .retain(|_, s| s.expires > Instant::now());
+            .prune(Instant::now());
     }
 
     fn ticket(&self, pfs: Zeroizing<[u8; 64]>) -> [u8; 16] {
         let mut ticket = [0; 16];
         OsRng.fill_bytes(&mut ticket);
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.retain(|_, s| s.expires > Instant::now());
         // Do not evict live tickets to make room: that interrupts a valid 0-RTT
         // client. Advertise 1-RTT when the bounded cache cannot accept a ticket.
-        let seconds = if sessions.len() < self.limits.max_sessions {
-            self.lifetime
-        } else {
-            0
-        };
-        ticket[..2].copy_from_slice(&seconds.to_be_bytes());
-        if seconds != 0 {
-            sessions.insert(
-                ticket,
-                Session {
-                    pfs,
-                    expires: Instant::now() + Duration::from_secs(seconds.into()),
-                    seen: HashSet::new(),
-                },
-            );
+        ticket[..2].copy_from_slice(&self.lifetime.to_be_bytes());
+        if !sessions.insert(
+            ticket,
+            Session {
+                pfs,
+                seen: HashSet::new(),
+            },
+            Instant::now(),
+        ) {
+            ticket[..2].fill(0);
         }
         ticket
     }
@@ -130,9 +128,8 @@ impl Server {
     fn resume(&self, ticket: [u8; 16], nfs: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>> {
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let s = sessions
-            .get_mut(&ticket)
+            .get_mut(&ticket, Instant::now())
             .context("expired or unknown session ticket")?;
-        ensure!(s.expires > Instant::now(), "expired session ticket");
         ensure!(
             s.seen.len() < self.limits.max_resumes_per_session,
             "session replay cache limit reached; renegotiation needed"
@@ -307,6 +304,73 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn resumed_nfs_is_accepted_exactly_once_within_budget(
+            budget in 1usize..17, values in prop::collection::vec(0u8..24, 0..100)
+        ) {
+            let mut server = instance(1);
+            server.limits.max_resumes_per_session = budget;
+            let ticket = server.ticket(Zeroizing::new([41; 64]));
+            let mut seen = HashSet::new();
+            for value in values {
+                let expected = seen.len() < budget && !seen.contains(&value);
+                prop_assert_eq!(server.resume(ticket, &[value; 32]).is_ok(), expected);
+                if expected {
+                    seen.insert(value);
+                }
+            }
+        }
+
+        #[test]
+        fn ticket_pressure_preserves_every_live_session(capacity in 0usize..17, requests in 0usize..64) {
+            let server = instance(capacity);
+            let mut accepted = Vec::new();
+            for _ in 0..requests {
+                let ticket = server.ticket(Zeroizing::new([41; 64]));
+                if accepted.len() < capacity {
+                    prop_assert_eq!(u16::from_be_bytes(ticket[..2].try_into().unwrap()), 600);
+                    accepted.push(ticket);
+                } else {
+                    prop_assert_eq!(&ticket[..2], &[0, 0]);
+                }
+            }
+            for ticket in accepted {
+                prop_assert!(server.resume(ticket, &[43; 32]).is_ok());
+            }
+            prop_assert_eq!(
+                server.sessions.lock().unwrap().len(),
+                capacity.min(requests)
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_resume_of_one_nfs_has_one_winner() {
+        let server = Arc::new(instance(1));
+        let ticket = server.ticket(Zeroizing::new([41; 64]));
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let tasks: Vec<_> = (0..16)
+            .map(|_| {
+                let server = server.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    server.resume(ticket, &[43; 32]).is_ok()
+                })
+            })
+            .collect();
+        assert_eq!(
+            tasks
+                .into_iter()
+                .map(|task| task.join().unwrap())
+                .filter(|accepted| *accepted)
+                .count(),
+            1
+        );
+    }
     fn instance(max_sessions: usize) -> Server {
         let config = EncryptionConfig {
             appearance: Appearance::Native,
@@ -364,16 +428,15 @@ mod tests {
     #[test]
     fn expired_sessions_are_rejected_and_pruned() {
         let server = instance(1);
+        *server.sessions.lock().unwrap() = ExpiringCache::new(1, Duration::from_millis(1));
         let ticket = server.ticket(Zeroizing::new([41; 64]));
         server
             .sessions
             .lock()
             .unwrap()
-            .get_mut(&ticket)
-            .unwrap()
-            .expires = Instant::now() - Duration::from_secs(1);
+            .prune(Instant::now() + Duration::from_secs(1));
         assert!(server.resume(ticket, &[43; 32]).is_err());
         server.prune();
-        assert!(server.sessions.lock().unwrap().is_empty());
+        assert_eq!(server.sessions.lock().unwrap().len(), 0);
     }
 }

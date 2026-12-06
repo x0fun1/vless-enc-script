@@ -1,6 +1,6 @@
 # 独立 VLESS Encryption Rust 核心
 
-版本 **0.3.8**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
+版本 **0.3.9**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
 
 本项目尚未经过独立安全审计。普通 Encryption 基线和后续实验功能的验证范围分别记录于 [VALIDATION.md](VALIDATION.md)。Debian 13 上的 v0.3.1 systemd 三节点及 NVIDIA target smoke 已完成；临时节点已删除并恢复原 0.2.0 安装。长时间运行、移动网络、其他公网目标和完整 fingerprint parity 尚未验证；off-host 入站测试未做。
 
@@ -136,7 +136,7 @@ systemctl restart vless-rust@node-<ID>
 
 旧版单节点和所有模板实例统一写入 `vless-rust` 日志命名空间。安装器为此命名空间启用持久存储，并配置 journald 的 `MaxRetentionSec=25h` 与 `MaxFileSec=1h`。项目 timer 每小时轮转并清理超过 25 小时的归档日志，重启后会补跑错过的日历任务。清理服务依赖命名空间 journald，并只对该命名空间的日志目录开放写权限。多留一个小时用于 journal 文件边界，日志至少滚动保留一天，通常约 25–26 小时，不会在某个整点清空当天日志。策略只应用于 vless-rust 节点，不改变主机其他服务的日志设置；空间不足或高日志量触发 journald 空间上限时，实际时长仍可能缩短。
 
-不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.8` release 下载二进制、部署包和 SHA-256 文件。
+不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.9` release 下载二进制、部署包和 SHA-256 文件。
 
 ## 从现有普通节点迁移
 

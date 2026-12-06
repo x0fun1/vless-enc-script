@@ -112,6 +112,29 @@ pub fn private_domain(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    proptest! {
+        #[test]
+        fn ipv4_mapped_addresses_have_identical_policy(address in any::<u32>()) {
+            let ip = std::net::Ipv4Addr::from(address);
+            prop_assert_eq!(
+                private_ip(ip.into()),
+                private_ip(ip.to_ipv6_mapped().into())
+            );
+        }
+
+        #[test]
+        fn domain_policy_is_case_and_absolute_name_independent(
+            host in prop_oneof![
+                "[a-z]{1,20}(\\.[a-z]{1,20}){0,4}",
+                "[a-z]{1,20}\\.(lan|localdomain|example|invalid|localhost|test|local|home\\.arpa|internal)",
+            ],
+        ) {
+            let expected = private_domain(&host);
+            prop_assert_eq!(private_domain(&host.to_uppercase()), expected);
+            prop_assert_eq!(private_domain(&format!("{host}.")), expected);
+        }
+    }
     #[test]
     fn blocks_ipv4_mapped_and_ipv6_special_ranges() {
         for address in [

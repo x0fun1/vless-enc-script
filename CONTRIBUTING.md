@@ -1,6 +1,6 @@
 # 开发与仓库维护
 
-当前包版本为 **0.3.8**。实际执行过的检查及平台限制见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)。历史 Debian / systemd 结果适用于文中记录的源代码和二进制。
+当前包版本为 **0.3.9**。实际执行过的检查及平台限制见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)。历史 Debian / systemd 结果适用于文中记录的源代码和二进制。
 
 ## 仓库地图
 
@@ -20,7 +20,7 @@
 ## 开发环境
 
 - 安装 Rust / rustup，使用 `rust-core/rust-toolchain.toml` 固定的 **1.100.0**，并安装 rustfmt、clippy 及平台链接工具。Windows 的 MSVC 工具链需要 Visual Studio C++ Build Tools 和 Windows SDK。
-- 安装 Python **3.10 或更新版本**；仓库 Python 工具使用标准库。以下命令用 `python`，Linux 可改为 `python3`。
+- 安装 Python **3.10 或更新版本**；互通、CLI 及部署回归使用标准库，SMT 模型检查需要开发依赖 `z3-solver==4.15.4.0`。以下命令用 `python`，Linux 可改为 `python3`。
 - Windows 部署回归需要 Git for Windows 的 Git Bash。测试会选择实际的 MSYS Bash，并为模拟命令设置 PATH；Linux 需要 Bash。
 - REALITY / Vision TLS 互通需要 PATH 中的 OpenSSL，支持 `req -addext` 和 `x509 -copy_extensions`；可使用 OpenSSL 3。
 - 官方参考下载器固定 **Xray-core v26.11.9** 及资产 SHA-256，当前支持 Windows / Linux x86_64；不把生产服务所用 Xray 当作测试依赖。
@@ -50,6 +50,15 @@ git diff --check
 ```
 
 完整 CLI 回归需要先构建 release 二进制并下载固定官方参考。`tests/regression.py` 模拟系统命令，不能代替 Linux 上真实安装、服务启停、迁移回滚和权限检查。所有平台结果应在验证记录中写明；Windows 无法验证 Unix 配置属主 / 属组及 systemd 行为。
+
+`cargo test --locked` 同时执行生成性质并缩减失败输入。SMT 检查使用固定 Z3 版本，CI 在 x86_64 构建中执行。可在根目录安装到被忽略的本地目录后复现。
+
+```text
+python -m pip install --target .build/verification z3-solver==4.15.4.0
+python rust-core/tools/verify_invariants.py
+```
+
+历史修复对应的性质、模型前提、反例、测量方法与覆盖缺口见 [不变量验证记录](docs/INVARIANTS.md)。
 
 Windows 官方客户端互通示例：
 

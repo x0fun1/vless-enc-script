@@ -171,3 +171,24 @@ v0.3.4 部署时，日志保留 oneshot 服务未能启动，安装器因此回�
 - 23 项部署 / 菜单回归与 19 项 CLI 回归通过，另 1 项 Unix 文件属组和权限测试在 Windows 跳过。
 - 最终 `0.3.8` 二进制通过官方 Xray v26.11.9 的 3 组 quick 互通，包括普通 Encryption 1 组及 REALITY + Vision 的 Mux 关闭 / 开启 2 组。功能候选的 40 组完整矩阵记录见上一节。
 - Windows release 二进制 SHA-256 为 `887e46135f6bf99fc8603fda8ba6ce7707e377efa597958ba07157332a319305`。本轮未执行 Linux/systemd 实机升级，Linux 两架构构建与 CI 检查由发布工作流执行。
+
+## 2026-12-06 性能与性质验证候选（Windows，未发布）
+
+本轮基于 `9895ed9`，本地候选版本字符串仍为 `0.3.8`。Encryption / REALITY 缓存改为按固定到期顺序回收，精简 BLAKE3 的未使用模式并复用优化材料派生，修正 Mux 工作函数的半关闭空闲窗口及代次溢出处理。新增 26 个生成性质及历史修复映射，Z3 检查纳入 CI。
+
+- Rust 77 项通过，1 项手动性能测试单独执行通过。格式、strict Clippy、locked release 构建通过。
+- 部署 / 菜单 28 项通过，CLI 21 项通过，1 项 Unix 权限与属主检查在 Windows 跳过。
+- 同一最终候选通过官方 Xray v26.11.9 的 53 组互通，包含普通 Encryption、plain Vision、八层中继、REALITY + Vision 及 random ML-DSA-65 quick。
+- 缓存维护微基准中，1,024 条有效记录耗时中位数由 29,249 ns 降为 29 ns，65,536 条由 1,940,578 ns 降为 33 ns。端到端回环吞吐三次中位数为基线 632.39、候选 698.19 MiB/s，样本范围重叠。
+- Z3 4.15.4.0 得到 19 个预期 `unsat` 和 4 个预期 `sat`，证明范围限于记录的状态转换模型。
+- 候选二进制 SHA-256 为 `f4cff41e5d4f8f119f6b6a92e5a40e9971ca51f8c48be2db7a84832635d642c1`。本轮尚无新 Linux/systemd、aarch64 或远端 CI 结果。
+
+整机 100 倍提速、仓库删减一半、全部历史缺陷的生成性质以及完整协议形式化证明均尚未达成。测量、历史映射、假设及反例见 [不变量验证记录](../docs/INVARIANTS.md)。
+
+## 2026-12-06 v0.3.9 发布前检查（Windows）
+
+- 核心、两层安装器和菜单版本统一为 `0.3.9`，发布范围包含上述性能与性质验证改动。
+- 77 项 Rust 测试、格式检查、严格 Clippy 和 locked release 构建通过。28 项部署 / 菜单回归通过，工作流的 12 个 Bash step 语法检查和版本门禁通过。
+- 最终 `0.3.9` 二进制通过 21 项 CLI 回归，1 项 Unix 权限与属主检查在 Windows 跳过；通过官方 Xray v26.11.9 的 6 组 quick 互通，包含普通 Encryption、plain Vision、REALITY + Vision 和 random ML-DSA-65。功能候选的 53 组完整互通矩阵见上一节。
+- Z3 4.15.4.0 的 19 个模型证明与 4 个反例均符合预期，每组前提检查为可满足。
+- Windows release 二进制 SHA-256 为 `d56e51e3fe21822ad1917f9a1fa3ce8b4e9c941e917302ba0e23c8181b817f0d`。Linux 两架构构建、Unix 权限及 systemd 单元静态检查由发布工作流执行，本地尚未运行该版本的 Linux/systemd 实机升级。

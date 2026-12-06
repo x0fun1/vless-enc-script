@@ -53,6 +53,11 @@ jobs:
       - name: Rust clippy
         working-directory: rust-core
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Verify transition invariants
+        if: matrix.arch == 'x86_64'
+        run: |
+          python3 -m pip --disable-pip-version-check install --target .build/verification z3-solver==4.15.4.0
+          python3 rust-core/tools/verify_invariants.py
       - name: Deployment/menu regression tests
         shell: bash
         run: |

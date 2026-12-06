@@ -554,8 +554,113 @@ pub async fn udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::{cell::OnceCell, future::ready};
     use tokio::net::TcpSocket;
+
+    proptest! {
+        #[test]
+        fn retry_schedule_is_bounded_and_only_retries_transient_errors(
+            error_index in 0usize..9, failures in 0usize..6,
+        ) {
+            let (kind, retryable) = [
+                (io::ErrorKind::ConnectionRefused, true),
+                (io::ErrorKind::ConnectionReset, true),
+                (io::ErrorKind::ConnectionAborted, true),
+                (io::ErrorKind::TimedOut, true),
+                (io::ErrorKind::HostUnreachable, true),
+                (io::ErrorKind::NetworkUnreachable, true),
+                (io::ErrorKind::PermissionDenied, false),
+                (io::ErrorKind::InvalidInput, false),
+                (io::ErrorKind::NotFound, false),
+            ][error_index];
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut attempts = 0;
+                let start = Instant::now();
+                let result = retry_tcp_connect(|| {
+                    let failed = attempts < failures;
+                    attempts += 1;
+                    ready(if failed {
+                        Err(io::Error::from(kind))
+                    } else {
+                        Ok(())
+                    })
+                })
+                .await;
+                let expected = if retryable { (failures + 1).min(3) } else { 1 };
+                assert_eq!(attempts, expected);
+                assert_eq!(result.is_ok(), failures < expected);
+                assert_eq!(start.elapsed().as_millis(), [0, 50, 250][expected - 1]);
+            });
+        }
+
+        #[test]
+        fn happy_eyeballs_chooses_the_first_success(primary_ms in 1u64..1000, fallback_ms in 1u64..1000) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let start = Instant::now();
+                let result = staggered_connect(
+                    async {
+                        sleep(Duration::from_millis(primary_ms)).await;
+                        Ok(1)
+                    },
+                    async {
+                        sleep(Duration::from_millis(fallback_ms)).await;
+                        Ok(2)
+                    },
+                )
+                .await
+                .unwrap();
+                let fallback_at = 250 + fallback_ms;
+                assert_eq!(result, if primary_ms <= fallback_at { 1 } else { 2 });
+                assert_eq!(
+                    start.elapsed(),
+                    Duration::from_millis(primary_ms.min(fallback_at))
+                );
+            });
+        }
+
+        #[test]
+        fn half_close_grace_tracks_each_forwarded_chunk(gaps in prop::collection::vec(1u64..800, 2..30)) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let activity = Activity::new();
+                activity
+                    .drain_after_eof(
+                        async {
+                            for gap in gaps {
+                                sleep(Duration::from_millis(gap)).await;
+                                activity.touch();
+                            }
+                            Ok(())
+                        },
+                        1,
+                        "test",
+                    )
+                    .await
+                    .unwrap();
+                let start = Instant::now();
+                let result = activity
+                    .drain_after_eof(std::future::pending(), 1, "test")
+                    .await;
+                assert!(result.is_err());
+                assert_eq!(start.elapsed(), Duration::from_secs(1));
+            });
+        }
+    }
 
     #[tokio::test]
     async fn retries_when_the_destination_starts_listening() {

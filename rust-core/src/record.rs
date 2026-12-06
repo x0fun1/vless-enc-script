@@ -351,10 +351,199 @@ mod tests {
         forward::{self, Activity, Target},
         vision::{Decoder as VisionDecoder, Encoder as VisionEncoder, SharedState},
     };
+    use proptest::prelude::*;
     use tokio::{
         net::{TcpListener, TcpStream},
         time::{Duration, timeout},
     };
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn encrypted_stream_preserves_bytes_across_record_nonce_and_io_boundaries(
+            payload in prop::collection::vec(any::<u8>(), 1..70000),
+            write_size in 1usize..20000, read_size in 1usize..10000,
+            chacha in any::<bool>(), masked in any::<bool>(),
+            nonce_distance in 0u128..6,
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let algorithm = if chacha {
+                    Algorithm::ChaCha
+                } else {
+                    Algorithm::Aes
+                };
+                let (_, mut client, mut server, _) = pair(algorithm).await;
+                let nonce = (((1u128 << 96) - 1) - nonce_distance).to_be_bytes();
+                client.cipher.nonce.copy_from_slice(&nonce[4..]);
+                server.cipher.nonce.copy_from_slice(&nonce[4..]);
+                if masked {
+                    client.mask = Some(header_mask(&[42; 32], &[43; 16]));
+                    server.mask = Some(header_mask(&[42; 32], &[43; 16]));
+                }
+                let sending = async {
+                    for chunk in payload.chunks(write_size) {
+                        client.write_all(chunk).await.unwrap();
+                    }
+                    client.shutdown().await.unwrap();
+                };
+                let receiving = async {
+                    let mut output = vec![0; payload.len()];
+                    for chunk in output.chunks_mut(read_size) {
+                        server.read_exact(chunk).await.unwrap();
+                    }
+                    assert_eq!(output, payload);
+                    assert_eq!(server.read_some(&mut [0; 1]).await.unwrap(), 0);
+                };
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    tokio::join!(sending, receiving);
+                })
+                .await
+                .unwrap();
+            });
+        }
+
+        #[test]
+        fn direct_masked_records_reject_every_truncated_body(
+            body in prop::collection::vec(any::<u8>(), 17..256), cut in any::<usize>(), chunk in 1usize..15,
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (_, mut client, mut server, _, _, _) = vision_direct_pair().await;
+                let mut record = vec![23, 3, 3];
+                record.extend_from_slice(&(body.len() as u16).to_be_bytes());
+                record.extend_from_slice(&body);
+                let end = 5 + cut % body.len();
+                for bytes in record[..end].chunks(chunk) {
+                    client.write_all(bytes).await.unwrap();
+                }
+                assert!(client.shutdown().await.is_err());
+                let mut buffer = vec![0; record.len()];
+                assert!(server.read_exact(&mut buffer).await.is_err());
+            });
+        }
+
+        #[test]
+        fn mux_completion_preserves_a_partially_consumed_next_frame(
+            payload in prop::collection::vec(any::<u8>(), 1..65), cut in any::<usize>(),
+        ) {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (mut client_reader, mut client_writer, mut server_reader, server_writer) =
+                    pair(Algorithm::Aes).await;
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = listener.local_addr().unwrap().port();
+                let make_frame = |id: u16, data: Option<&[u8]>| {
+                    let mut frame = vec![
+                        0,
+                        12,
+                        (id >> 8) as u8,
+                        id as u8,
+                        1,
+                        u8::from(data.is_some()),
+                        1,
+                    ];
+                    frame.extend_from_slice(&port.to_be_bytes());
+                    frame.extend_from_slice(&[1, 127, 0, 0, 1]);
+                    if let Some(data) = data {
+                        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                        frame.extend_from_slice(data);
+                    }
+                    frame
+                };
+                let first = make_frame(17, None);
+                let second = make_frame(18, Some(&payload));
+                let prefix = 1 + cut % (second.len() - 1);
+                let progress = Arc::new(tokio::sync::Notify::new());
+                let socket = std::mem::replace(&mut server_reader.socket, Box::new(tokio::io::empty()));
+                server_reader.socket = Box::new(PendingAfterRead {
+                    socket,
+                    consumed: 0,
+                    threshold: first.len() + prefix + 2 * 21,
+                    pending: progress.clone(),
+                });
+                let (close_first, finish_first) = tokio::sync::oneshot::channel();
+                let destination = async {
+                    let (first_socket, _) = listener.accept().await.unwrap();
+                    finish_first.await.unwrap();
+                    drop(first_socket);
+                    let (mut second_socket, _) = listener.accept().await.unwrap();
+                    let mut received = vec![0; payload.len()];
+                    second_socket.read_exact(&mut received).await.unwrap();
+                    assert_eq!(received, payload);
+                    second_socket.write_all(b"ack").await.unwrap();
+                };
+                let limits = Limits {
+                    allow_private_destinations: true,
+                    ..Limits::default()
+                };
+                let forwarding = crate::mux::serve(
+                    server_reader,
+                    server_writer,
+                    &limits,
+                    Activity::new(),
+                    Arc::new(tokio::sync::Semaphore::new(2)),
+                );
+                let client = async {
+                    client_writer.write_all(&first).await.unwrap();
+                    client_reader.read_exact(&mut [0; 2]).await.unwrap();
+                    client_writer.write_all(&second[..prefix]).await.unwrap();
+                    // The next frame is suspended after consuming the entire
+                    // prefix before stream 17 is permitted to complete.
+                    progress.notified().await;
+                    close_first.send(()).unwrap();
+                    let mut end = [0; 6];
+                    client_reader.read_exact(&mut end).await.unwrap();
+                    assert_eq!(end, [0, 4, 0, 17, 3, 0]);
+                    tokio::task::yield_now().await;
+                    client_writer.write_all(&second[prefix..]).await.unwrap();
+                    let mut frame = [0; 11];
+                    client_reader.read_exact(&mut frame).await.unwrap();
+                    assert_eq!(&frame[..8], &[0, 4, 0, 18, 2, 1, 0, 3]);
+                    assert_eq!(&frame[8..], b"ack");
+                    client_writer.shutdown().await.unwrap();
+                };
+                timeout(Duration::from_secs(5), async {
+                    let (_, result, _) = tokio::join!(destination, forwarding, client);
+                    result.unwrap();
+                })
+                .await
+                .unwrap();
+            });
+        }
+    }
+
+    struct PendingAfterRead {
+        socket: Box<dyn AsyncRead + Unpin + Send>,
+        consumed: usize,
+        threshold: usize,
+        pending: Arc<tokio::sync::Notify>,
+    }
+
+    impl AsyncRead for PendingAfterRead {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            context: &mut std::task::Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let before = buffer.filled().len();
+            let result = std::pin::Pin::new(&mut self.socket).poll_read(context, buffer);
+            self.consumed += buffer.filled().len() - before;
+            if result.is_pending() && self.consumed >= self.threshold {
+                self.pending.notify_one();
+            }
+            result
+        }
+    }
 
     async fn pair(algorithm: Algorithm) -> (Reader, Writer, Reader, Writer) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

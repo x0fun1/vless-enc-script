@@ -1,13 +1,10 @@
 #![forbid(unsafe_code)]
-#[allow(
-    dead_code,
-    clippy::chunks_exact_to_as_chunks,
-    clippy::explicit_counter_loop
-)]
+#[allow(clippy::chunks_exact_to_as_chunks)]
 mod blake3_reference;
 mod config;
 mod crypto;
 mod destination;
+mod expiring;
 mod forward;
 mod handshake;
 mod mux;

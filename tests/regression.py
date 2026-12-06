@@ -3,11 +3,13 @@ import json
 import os
 import pathlib
 import re
+import random
 import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -178,6 +180,23 @@ class DeploymentInstallerTests(unittest.TestCase):
                 result = subprocess.run([BASH, "-n", str(path)], capture_output=True, text=True, timeout=15)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_release_gate_accepts_only_the_matching_tag_for_generated_versions(self):
+        workflow = (ROOT / ".github/workflows/rust-core-release.yml").read_text(encoding="utf-8")
+        block = workflow.split("      - name: Read package version\n", 1)[1]
+        script = textwrap.dedent(block.split("        run: |\n", 1)[1].split("      - name:", 1)[0])
+        rng = random.Random(9895)
+        versions = [PACKAGE_VERSION] + [".".join(str(rng.randrange(100)) for _ in range(3)) for _ in range(5)]
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "rust-core").mkdir()
+            for version in versions:
+                (root / "rust-core/Cargo.toml").write_text(f'[package]\nversion = "{version}"\n')
+                for tag in (f"vless-rust-v{version}", "main", f"vless-rust-v{version}-rc1", "vless-rust-v999.999.999"):
+                    with self.subTest(version=version, tag=tag):
+                        result = subprocess.run([BASH, "-c", script], cwd=root, capture_output=True, text=True,
+                                                env=os.environ | {"GITHUB_REF_NAME": tag, "GITHUB_OUTPUT": (root / "output").as_posix()})
+                        self.assertEqual(result.returncode == 0, tag == f"vless-rust-v{version}", result.stderr)
+
 
 class ManagerTests(unittest.TestCase):
     def setUp(self):
@@ -274,6 +293,30 @@ class ManagerTests(unittest.TestCase):
         node = next(iter(self.configs()))
         self.assertEqual(state["vless-rust@" + node], "active")
 
+    def test_restart_core_matches_every_subset_of_legacy_and_three_nodes(self):
+        config = {"listen": "[::]:18443", "users": ["12345678-1234-4234-8234-123456789abc"], "reality": False}
+        self.nodes.mkdir(parents=True)
+        (self.nodes.parent / "config.json").write_text(json.dumps(config))
+        services = ["vless-rust"]
+        for index in range(3):
+            node = "node-" + f"{index:032x}"
+            directory = self.nodes / node
+            directory.mkdir()
+            (directory / "config.json").write_text(json.dumps(config))
+            services.append("vless-rust@" + node)
+        before = self.configs()
+        for active_mask in range(1 << len(services)):
+            with self.subTest(active_mask=active_mask):
+                state = {service: "active" if active_mask & (1 << index) else "inactive" for index, service in enumerate(services)}
+                (self.root / "fake-state.json").write_text(json.dumps(state))
+                (self.root / "service-calls.jsonl").write_text("")
+                self.run_menu("7\ny\n0\n" if active_mask else "7\n0\n")
+                restarted = [call[-1] for call in self.calls() if call[0] in ("restart", "try-restart")]
+                self.assertCountEqual(restarted, [service for service in services if state[service] == "active"])
+                after = json.loads((self.root / "fake-state.json").read_text())
+                self.assertEqual({service: after[service] for service in services}, state)
+                self.assertEqual(self.configs(), before)
+
     def test_idle_prompt_exits_manager_and_releases_session(self):
         update = self.write_update_installer()
         for inputs, expected in ((b"", None), (b"1\n", "VLESS + Encryption"), (b"10\n", "版本比较：一致")):
@@ -319,6 +362,19 @@ class ManagerTests(unittest.TestCase):
         restored = subprocess.run([BASH, str(helper), "restore"], capture_output=True, text=True, encoding="utf-8", timeout=15, env=self.env)
         self.assertEqual(restored.returncode, 0, restored.stderr)
         self.assertEqual(config.read_text(encoding="utf-8"), original)
+
+    def test_ipv4_helper_refuses_all_incomplete_marker_states_without_modification(self):
+        helper = self.root / "usr/local/bin/prefer-ipv4"
+        config = self.root / "etc/gai.conf"
+        begin, end = "# BEGIN prefer-ipv4.sh\n", "# END prefer-ipv4.sh\n"
+        for markers in (begin, end, end + begin, begin + begin + end, begin + end + end, "# prefer-ipv4.sh saved: precedence ::/0 40\n"):
+            for action in ("enable", "restore"):
+                with self.subTest(markers=markers, action=action):
+                    original = "# User configuration\nprecedence ::1/128 50\n" + markers
+                    config.write_text(original, encoding="utf-8")
+                    result = subprocess.run([BASH, str(helper), action], capture_output=True, env=self.env, timeout=15)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(config.read_text(encoding="utf-8"), original)
 
     def test_multiple_nodes_survive_create_show_and_delete(self):
         self.run_menu("1\n1\n18443\n0\n")
@@ -431,6 +487,20 @@ class ManagerTests(unittest.TestCase):
         )
         return update
 
+    def test_version_comparison_matches_generated_numeric_versions(self):
+        current = tuple(map(int, PACKAGE_VERSION.split(".")))
+        rng = random.Random(9895)
+        versions = {current, (0, 0, 0), (current[0], current[1], current[2] + 10)}
+        versions.update(tuple(rng.randrange(100) for _ in range(3)) for _ in range(8))
+        for version in sorted(versions):
+            with self.subTest(version=version):
+                update = self.write_update_installer(".".join(map(str, version)))
+                result = self.run_menu("10\nn\n0\n", FAKE_UPDATE_SCRIPT=update.as_posix())
+                expected = "版本比较：一致" if version == current else "GitHub 有新版本" if version > current else "当前脚本较新"
+                self.assertIn(expected, result.stdout)
+                self.assertFalse((self.root / "update-called").exists())
+                self.assertFalse(list(self.root.glob("venc-update.*")))
+
     def test_update_option_compares_versions_before_confirming(self):
         prefix, patch = PACKAGE_VERSION.rsplit(".", 1)
         for version, comparison in (
@@ -454,6 +524,21 @@ class ManagerTests(unittest.TestCase):
         self.assertIn(f"当前脚本版本：v{PACKAGE_VERSION}", result.stdout)
         self.assertIn("无法获取 GitHub 可更新版本，暂时无法比较", result.stderr)
         self.assertFalse(list(self.root.glob("venc-update.*")))
+
+    def test_failed_update_exit_codes_preserve_legacy_credentials_and_service(self):
+        legacy, _, update = self.prepare_update_with_legacy_node()
+        before = legacy.read_bytes()
+        for status in (1, 2, 22, 127):
+            with self.subTest(status=status):
+                update.write_text(f'CORE_VERSION="{PACKAGE_VERSION}"\nexit {status}\n', encoding="utf-8")
+                result = self.run_menu("10\ny\n0\n", FAKE_UPDATE_SCRIPT=update.as_posix())
+                self.assertIn("在线更新失败，旧版脚本仍可继续使用", result.stderr)
+                self.assertEqual(legacy.read_bytes(), before)
+                state = json.loads((self.root / "fake-state.json").read_text())
+                self.assertEqual(state["vless-rust"], "active")
+                self.assertEqual(state["enabled:vless-rust"], "enabled")
+                self.assertEqual(self.configs(), {})
+                self.assertFalse(list(self.root.glob("venc-update.*")))
 
     def prepare_update_with_legacy_node(self):
         directory = self.root / "usr/local/etc/vless-rust"

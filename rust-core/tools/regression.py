@@ -1,12 +1,14 @@
 """CLI, migration and real socket resource/authorization regressions."""
 import base64
 import contextlib
+import concurrent.futures
 import json
 import os
 import pathlib
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -60,6 +62,57 @@ class Regression(unittest.TestCase):
             result = subprocess.run([str(RUST), "init", "--config", str(path), "--host", "127.0.0.1"], capture_output=True, creationflags=CREATE_FLAGS)
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(path.read_text(), "original")
+
+    def test_concurrent_init_has_one_winner_and_a_complete_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "node with spaces.json"
+            def initialize(index):
+                return subprocess.run(
+                    [str(RUST), "init", "--config", str(path), "--host", "example.com", "--port", str(18443 + index)],
+                    capture_output=True, creationflags=CREATE_FLAGS,
+                ).returncode
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as workers:
+                statuses = list(workers.map(initialize, range(8)))
+            self.assertEqual(statuses.count(0), 1)
+            config = json.loads(path.read_text())
+            self.assertIn(int(config["listen"].rsplit(":", 1)[1]), range(18443, 18451))
+            subprocess.check_call([str(RUST), "check", "--config", str(path)], stdout=subprocess.DEVNULL, creationflags=CREATE_FLAGS)
+
+    def test_atomic_reconfiguration_preserves_credentials_for_concurrent_readers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "node with spaces.json"
+            value = self.config(18443)
+            path.write_text(json.dumps(value))
+            failures = []
+            stopped = threading.Event()
+            reads = []
+            def read_config():
+                while not stopped.is_set():
+                    try:
+                        config = json.loads(path.read_text())
+                        self.assertEqual(config["users"], value["users"])
+                        self.assertEqual(config["decryption"], value["decryption"])
+                        self.assertIn(int(config["listen"].rsplit(":", 1)[1]), range(18443, 18459))
+                        reads.append(1)
+                    except BaseException as error:
+                        failures.append(error)
+                        return
+                    stopped.wait(0.001)
+            reader = threading.Thread(target=read_config)
+            reader.start()
+            try:
+                for index in range(16):
+                    subprocess.check_call(
+                        [str(RUST), "configure", "--config", str(path), "--host", "example.com", "--port", str(18443 + index),
+                         "--vision" if index % 2 else "--no-vision"],
+                        stdout=subprocess.DEVNULL, creationflags=CREATE_FLAGS,
+                    )
+            finally:
+                stopped.set()
+                reader.join(timeout=5)
+            self.assertTrue(reads)
+            self.assertFalse(failures, failures)
+            self.assertFalse(list(path.parent.glob("*.tmp")))
 
     def test_link_reconstructs_existing_credentials(self):
         for appearance in ("native", "xorpub", "random"):

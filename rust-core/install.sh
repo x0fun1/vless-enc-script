@@ -50,7 +50,7 @@ if [[ -z "$BINARY" ]]; then
     cargo build --manifest-path "$ROOT/Cargo.toml" --locked --release
     BINARY="$ROOT/target/release/vless-rust"
 fi
-[[ -x "$BINARY" && "$("$BINARY" version)" == 'vless-rust 0.3.8 reference Xray-core v26.11.9' ]] || { printf 'Expected vless-rust 0.3.8, reference Xray-core v26.11.9.\n' >&2; exit 1; }
+[[ -x "$BINARY" && "$("$BINARY" version)" == 'vless-rust 0.3.9 reference Xray-core v26.11.9' ]] || { printf 'Expected vless-rust 0.3.9, reference Xray-core v26.11.9.\n' >&2; exit 1; }
 if ! getent group vless-rust >/dev/null; then groupadd --system vless-rust; fi
 if ! id vless-rust >/dev/null 2>&1; then useradd --system --gid vless-rust --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin vless-rust; fi
 install -d -m 0750 -o root -g vless-rust /usr/local/etc/vless-rust /usr/local/etc/vless-rust/nodes

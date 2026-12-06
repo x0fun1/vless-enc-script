@@ -302,8 +302,7 @@ pub struct Server {
     signing_key: Arc<dyn rustls::sign::SigningKey>,
     cert_public: Vec<u8>,
     mldsa_signing_key: Option<MlDsaSigningKey<MlDsa65>>,
-    seen: Mutex<HashMap<[u8; 32], Instant>>,
-    max_seen: usize,
+    seen: Mutex<crate::expiring::ExpiringCache<[u8; 32], ()>>,
     target_profile_cache: Mutex<HashMap<TargetProfileKey, TargetTlsProfile>>,
     listen: std::net::SocketAddr,
     allow_private_destinations: bool,
@@ -382,6 +381,10 @@ impl Server {
             &PrivatePkcs8KeyDer::from(private.as_ref().to_vec()).into(),
         )?;
         let mldsa_signing_key = config.mldsa65_signing_key()?;
+        let seen = crate::expiring::ExpiringCache::new(
+            max_seen.max(1),
+            Duration::from_secs(config.max_time_diff_secs * 2 + 1),
+        );
         Ok(Self {
             secret: config.secret()?,
             sid: config.sid()?,
@@ -389,8 +392,7 @@ impl Server {
             signing_key,
             cert_public: public,
             mldsa_signing_key,
-            seen: Mutex::new(HashMap::new()),
-            max_seen: max_seen.max(1),
+            seen: Mutex::new(seen),
             target_profile_cache: Mutex::new(HashMap::new()),
             listen,
             allow_private_destinations,
@@ -439,16 +441,11 @@ impl Server {
                 "REALITY timestamp outside allowed window"
             );
             let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-            seen.retain(|_, expires| *expires > Instant::now());
             let digest = ring::digest::digest(&ring::digest::SHA256, hello);
             let id = <[u8; 32]>::try_from(digest.as_ref())?;
             ensure!(
-                seen.len() < self.max_seen && !seen.contains_key(&id),
+                seen.insert(id, (), Instant::now()),
                 "REALITY replay or replay cache full"
-            );
-            seen.insert(
-                id,
-                Instant::now() + Duration::from_secs(self.config.max_time_diff_secs * 2 + 1),
             );
             return Ok(auth);
         }
@@ -1248,8 +1245,81 @@ impl AsyncWrite for Replay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::net::Ipv4Addr;
     use tokio::net::TcpListener;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn replay_pressure_never_readmits_an_authenticated_hello(capacity in 1usize..9, attempts in 1usize..17) {
+            let config = RealityConfig::generate("example.com".into(), "example.com:443".into()).unwrap();
+            let server = Server::new(
+                config.clone(),
+                capacity,
+                "127.0.0.1:443".parse().unwrap(),
+                false,
+            )
+            .unwrap();
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let mut hellos = Vec::new();
+            for index in 0..attempts {
+                let hello = authenticated_hello(&config, now, config.sid().unwrap());
+                prop_assert_eq!(server.authenticate(&hello).is_ok(), index < capacity);
+                hellos.push(hello);
+            }
+            for hello in hellos {
+                prop_assert!(server.authenticate(&hello).is_err());
+            }
+            prop_assert_eq!(server.seen.lock().unwrap().len(), capacity.min(attempts));
+        }
+
+        #[test]
+        fn listener_guard_is_preserved_by_ipv4_mapping(address in any::<u32>(), port in 1u16..65535, allow_private in any::<bool>()) {
+            let config = RealityConfig::generate("example.com".into(), "example.com:443".into()).unwrap();
+            let server = Server::new(
+                config,
+                1,
+                SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), port),
+                allow_private,
+            )
+            .unwrap();
+            let ip = Ipv4Addr::from(address);
+            let accepted = SocketAddr::new(ip.into(), port);
+            prop_assert!(server.validate_target_address(accepted, accepted).is_err());
+            let mapped = SocketAddr::new(ip.to_ipv6_mapped().into(), port);
+            prop_assert!(server.validate_target_address(mapped, accepted).is_err());
+            let other = SocketAddr::new(ip.into(), port + 1);
+            prop_assert_eq!(
+                server.validate_target_address(other, accepted).is_ok(),
+                allow_private || !crate::destination::private_ip(ip.into())
+            );
+        }
+
+        #[test]
+        fn client_hello_parser_is_total_on_bounded_untrusted_input(bytes in prop::collection::vec(any::<u8>(), 0..4096)) {
+            let _ = Hello::parse(&bytes);
+        }
+
+        #[test]
+        fn explicit_roots_work_without_native_roots_and_reject_corruption(public in any::<[u8; 32]>(), bad_length in 0usize..100) {
+            let mut body = cert_body(&public, None);
+            body.extend(der(0x03, &[0; 65]));
+            let certificate = CertificateDer::from(der(0x30, &body));
+            let encoded = URL_SAFE_NO_PAD.encode(certificate.as_ref());
+            prop_assert_eq!(target_root_store(Vec::new(), &[encoded]).unwrap().len(), 1);
+            prop_assert!(
+                target_root_store(
+                    vec![certificate],
+                    &[URL_SAFE_NO_PAD.encode(vec![0; bad_length])]
+                )
+                .is_err()
+            );
+        }
+    }
 
     #[test]
     fn target_probe_roots_accept_explicit_trust_without_platform_certificates() {

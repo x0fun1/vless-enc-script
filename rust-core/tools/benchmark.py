@@ -86,18 +86,24 @@ def download(socks, target, size):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--rust", type=pathlib.Path,
+        default=ROOT / "rust-core/target/release" / ("vless-rust.exe" if os.name == "nt" else "vless-rust"),
+    )
+    parser.add_argument("--output", type=pathlib.Path, default=ROOT / ".build/benchmark")
+    parser.add_argument("--cores", choices=("rust", "xray"), nargs="+", default=["rust", "xray"])
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--idle-connections", type=int, default=64)
     parser.add_argument("--streams", type=int, default=4)
     parser.add_argument("--mib-per-stream", type=int, default=256)
     args = parser.parse_args()
-    rust = ROOT / "rust-core/target/release" / ("vless-rust.exe" if os.name == "nt" else "vless-rust")
+    rust = args.rust.resolve()
     xray = ROOT / ".build/reference" / ("xray.exe" if os.name == "nt" else "xray")
-    output = ROOT / ".build/benchmark"
+    output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     results = []
     with service(Bulk) as target:
-        for core in ("rust", "xray"):
+        for core in args.cores:
             for trial in range(args.trials):
                 with tempfile.TemporaryDirectory(dir=output) as directory:
                     d = pathlib.Path(directory)
@@ -141,7 +147,23 @@ def main():
                             finally:
                                 for s in idle:
                                     s.close()
-    report = {"platform": platform.platform(), "python": platform.python_version(), "reference": "Xray-core v26.11.9", "rust": "vless-rust 0.1.0 release", "load": vars(args), "notes": "Local loopback, same official client, payload hashes checked. RSS includes runtime and warmed pages; no claim about Linux or WAN speed.", "results": results}
+    version = subprocess.check_output([str(rust), "version"], text=True, creationflags=CREATE_FLAGS).strip()
+    report = {
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "reference": "Xray-core v26.11.9",
+        "rust": {
+            "path": str(rust),
+            "version": version,
+            "sha256": hashlib.sha256(rust.read_bytes()).hexdigest(),
+        },
+        "load": {
+            key: str(value) if isinstance(value, pathlib.Path) else value
+            for key, value in vars(args).items()
+        },
+        "notes": "Local loopback, same official client, payload hashes checked. RSS includes runtime and warmed pages; no claim about Linux or WAN speed.",
+        "results": results,
+    }
     (output / "results.json").write_text(json.dumps(report, indent=2) + "\n")
 
 if __name__ == "__main__":

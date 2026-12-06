@@ -208,6 +208,45 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn configuration_limit_bounds_bytes_consumed(length in 0usize..2_097_154) {
+            use std::cell::Cell;
+            struct CountingReader<'a> {
+                remaining: usize,
+                consumed: &'a Cell<usize>,
+            }
+            impl Read for CountingReader<'_> {
+                fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+                    let n = output.len().min(self.remaining);
+                    output[..n].fill(b' ');
+                    self.remaining -= n;
+                    self.consumed.set(self.consumed.get() + n);
+                    Ok(n)
+                }
+            }
+            let consumed = Cell::new(0);
+            let result = read_limited(CountingReader {
+                remaining: length,
+                consumed: &consumed,
+            });
+            prop_assert_eq!(result.is_ok(), length <= MAX_CONFIG_BYTES as usize);
+            prop_assert_eq!(consumed.get(), length.min(MAX_CONFIG_BYTES as usize + 1));
+        }
+
+        #[test]
+        fn authentication_relays_accept_only_one_to_eight_mlkem_seeds(lengths in prop::collection::vec(prop::sample::select(vec![0usize, 31, 32, 63, 64, 65]), 0..11)) {
+            let mut value = "mlkem768x25519plus.native.600s".to_owned();
+            for length in &lengths {
+                value.push('.');
+                value.push_str(&URL_SAFE_NO_PAD.encode(vec![42; *length]));
+            }
+            let expected = (1..=8).contains(&lengths.len()) && lengths.iter().all(|length| *length == 64);
+            prop_assert_eq!(EncryptionConfig::parse(&value).is_ok(), expected);
+        }
+    }
 
     #[test]
     fn configuration_read_stops_at_limit_even_for_unbounded_input() {

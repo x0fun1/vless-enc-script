@@ -474,6 +474,88 @@ pub fn is_complete_record(input: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn frames_preserve_payload_and_reject_every_incomplete_prefix(
+            uuid in any::<[u8; 16]>(), content in prop::collection::vec(any::<u8>(), 1..129),
+            padding in 0usize..33, chunk in 1usize..40,
+        ) {
+            let mut frame = uuid.to_vec();
+            frame.push(COMMAND_END);
+            frame.extend_from_slice(&(content.len() as u16).to_be_bytes());
+            frame.extend_from_slice(&(padding as u16).to_be_bytes());
+            frame.extend_from_slice(&content);
+            frame.resize(frame.len() + padding, 0);
+            for end in 1..=frame.len() {
+                let mut decoder = Decoder::new(uuid, SharedState::new(), true);
+                let mut result = Vec::new();
+                for bytes in frame[..end].chunks(chunk) {
+                    result.extend(decoder.decode(bytes).unwrap().bytes);
+                }
+                prop_assert_eq!(decoder.finish().is_ok(), end == frame.len());
+                if end == frame.len() {
+                    prop_assert_eq!(&result, &content);
+                }
+            }
+        }
+
+        #[test]
+        fn encoder_decoder_roundtrip_for_arbitrary_partitions(
+            uuid in any::<[u8; 16]>(), payload in prop::collection::vec(any::<u8>(), 1..25000),
+            chunk in 1usize..400,
+        ) {
+            let mut encoder = Encoder::new(uuid, SharedState::new(), true);
+            let mut decoder = Decoder::new(uuid, SharedState::new(), true);
+            let frame = encoder.encode(&payload).unwrap();
+            let mut result = Vec::new();
+            for bytes in frame.bytes.chunks(chunk) {
+                result.extend(decoder.decode(bytes).unwrap().bytes);
+            }
+            decoder.finish().unwrap();
+            prop_assert_eq!(result, payload);
+        }
+
+        #[test]
+        fn hello_detection_survives_generated_fragment_sizes(
+            client_chunks in prop::collection::vec(1usize..40, 1..40),
+            server_chunks in prop::collection::vec(1usize..40, 1..40),
+            cipher in prop::sample::select(vec![0x1301u16, 0x1302, 0x1303, 0x1305]),
+        ) {
+            let mut client = vec![0x16, 3, 1, 1, 4, 1];
+            client.resize(265, 0);
+            let mut server = vec![0; 86];
+            server[..6].copy_from_slice(&[0x16, 3, 3, 0, 81, 2]);
+            server[43] = 32;
+            server[76..78].copy_from_slice(&cipher.to_be_bytes());
+            server[80..].copy_from_slice(&[0, 0x2b, 0, 2, 3, 4]);
+            let state = SharedState::new();
+            for (hello, chunks) in [(&client, client_chunks), (&server, server_chunks)] {
+                let mut position = 0;
+                for size in chunks.into_iter().cycle() {
+                    let end = (position + size).min(hello.len());
+                    state.inspect(&hello[position..end]);
+                    position = end;
+                    if position == hello.len() {
+                        break;
+                    }
+                }
+            }
+            let (tls, tls12, direct) = state.inspect(&[]);
+            prop_assert!(tls && tls12);
+            prop_assert_eq!(direct, cipher != 0x1305);
+        }
+
+        #[test]
+        fn non_vision_prefix_mismatch_is_forwarded_immediately(payload in prop::collection::vec(any::<u8>(), 1..21)) {
+            let mut uuid = [0; 16];
+            uuid[0] = payload[0].wrapping_add(1);
+            let mut decoder = Decoder::new(uuid, SharedState::new(), false);
+            prop_assert_eq!(decoder.decode(&payload).unwrap().bytes, payload);
+            decoder.finish().unwrap();
+        }
+    }
 
     #[test]
     fn vision_eof_rejects_every_truncated_frame_component() {

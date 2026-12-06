@@ -1,26 +1,10 @@
-//! This is the reference implementation of BLAKE3. It is used for testing and
-//! as a readable example of the algorithms involved. Section 5.1 of [the BLAKE3
-//! spec](https://github.com/BLAKE3-team/BLAKE3-specs/blob/master/blake3.pdf)
-//! discusses this implementation. You can render docs for this implementation
-//! by running `cargo doc --open` in this directory.
-//!
-//! # Example
-//!
-//! ```
-//! let mut hasher = reference_impl::Hasher::new();
-//! hasher.update(b"abc");
-//! hasher.update(b"def");
-//! let mut hash = [0; 32];
-//! hasher.finalize(&mut hash);
-//! let mut extended_hash = [0; 500];
-//! hasher.finalize(&mut extended_hash);
-//! assert_eq!(hash, extended_hash[..32]);
-//! ```
+//! BLAKE3 reference implementation, restricted to hashing binary KDF contexts.
+//! Section 5.1 of https://github.com/BLAKE3-team/BLAKE3-specs/blob/master/blake3.pdf
+//! describes the original. Material hashing uses the optimized blake3 crate.
 
 use core::cmp::min;
 
 const OUT_LEN: usize = 32;
-const KEY_LEN: usize = 32;
 const BLOCK_LEN: usize = 64;
 const CHUNK_LEN: usize = 1024;
 
@@ -28,9 +12,7 @@ const CHUNK_START: u32 = 1 << 0;
 const CHUNK_END: u32 = 1 << 1;
 const PARENT: u32 = 1 << 2;
 const ROOT: u32 = 1 << 3;
-const KEYED_HASH: u32 = 1 << 4;
 const DERIVE_KEY_CONTEXT: u32 = 1 << 5;
-const DERIVE_KEY_MATERIAL: u32 = 1 << 6;
 
 const IV: [u32; 8] = [
     0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
@@ -143,22 +125,19 @@ impl Output {
         ))
     }
 
-    fn root_output_bytes(&self, out_slice: &mut [u8]) {
-        let mut output_block_counter = 0;
-        for out_block in out_slice.chunks_mut(2 * OUT_LEN) {
-            let words = compress(
-                &self.input_chaining_value,
-                &self.block_words,
-                output_block_counter,
-                self.block_len,
-                self.flags | ROOT,
-            );
-            // The output length might not be a multiple of 4.
-            for (word, out_word) in words.iter().zip(out_block.chunks_mut(4)) {
-                out_word.copy_from_slice(&word.to_le_bytes()[..out_word.len()]);
-            }
-            output_block_counter += 1;
+    fn root_hash(&self) -> [u8; OUT_LEN] {
+        let words = compress(
+            &self.input_chaining_value,
+            &self.block_words,
+            0,
+            self.block_len,
+            self.flags | ROOT,
+        );
+        let mut hash = [0; OUT_LEN];
+        for (word, output) in words.iter().zip(hash.chunks_exact_mut(4)) {
+            output.copy_from_slice(&word.to_le_bytes());
         }
+        hash
     }
 }
 
@@ -168,18 +147,16 @@ struct ChunkState {
     block: [u8; BLOCK_LEN],
     block_len: u8,
     blocks_compressed: u8,
-    flags: u32,
 }
 
 impl ChunkState {
-    fn new(key_words: [u32; 8], chunk_counter: u64, flags: u32) -> Self {
+    fn new(chunk_counter: u64) -> Self {
         Self {
-            chaining_value: key_words,
+            chaining_value: IV,
             chunk_counter,
             block: [0; BLOCK_LEN],
             block_len: 0,
             blocks_compressed: 0,
-            flags,
         }
     }
 
@@ -207,7 +184,7 @@ impl ChunkState {
                     &block_words,
                     self.chunk_counter,
                     BLOCK_LEN as u32,
-                    self.flags | self.start_flag(),
+                    DERIVE_KEY_CONTEXT | self.start_flag(),
                 ));
                 self.blocks_compressed += 1;
                 self.block = [0; BLOCK_LEN];
@@ -231,80 +208,42 @@ impl ChunkState {
             block_words,
             counter: self.chunk_counter,
             block_len: self.block_len as u32,
-            flags: self.flags | self.start_flag() | CHUNK_END,
+            flags: DERIVE_KEY_CONTEXT | self.start_flag() | CHUNK_END,
         }
     }
 }
 
-fn parent_output(
-    left_child_cv: [u32; 8],
-    right_child_cv: [u32; 8],
-    key_words: [u32; 8],
-    flags: u32,
-) -> Output {
+fn parent_output(left_child_cv: [u32; 8], right_child_cv: [u32; 8]) -> Output {
     let mut block_words = [0; 16];
     block_words[..8].copy_from_slice(&left_child_cv);
     block_words[8..].copy_from_slice(&right_child_cv);
     Output {
-        input_chaining_value: key_words,
+        input_chaining_value: IV,
         block_words,
         counter: 0,                  // Always 0 for parent nodes.
         block_len: BLOCK_LEN as u32, // Always BLOCK_LEN (64) for parent nodes.
-        flags: PARENT | flags,
+        flags: PARENT | DERIVE_KEY_CONTEXT,
     }
 }
 
-fn parent_cv(
-    left_child_cv: [u32; 8],
-    right_child_cv: [u32; 8],
-    key_words: [u32; 8],
-    flags: u32,
-) -> [u32; 8] {
-    parent_output(left_child_cv, right_child_cv, key_words, flags).chaining_value()
+fn parent_cv(left_child_cv: [u32; 8], right_child_cv: [u32; 8]) -> [u32; 8] {
+    parent_output(left_child_cv, right_child_cv).chaining_value()
 }
 
 /// An incremental hasher that can accept any number of writes.
-pub struct Hasher {
+struct Hasher {
     chunk_state: ChunkState,
-    key_words: [u32; 8],
     cv_stack: [[u32; 8]; 54], // Space for 54 subtree chaining values:
     cv_stack_len: u8,         // 2^54 * CHUNK_LEN = 2^64
-    flags: u32,
 }
 
 impl Hasher {
-    fn new_internal(key_words: [u32; 8], flags: u32) -> Self {
+    fn new() -> Self {
         Self {
-            chunk_state: ChunkState::new(key_words, 0, flags),
-            key_words,
+            chunk_state: ChunkState::new(0),
             cv_stack: [[0; 8]; 54],
             cv_stack_len: 0,
-            flags,
         }
-    }
-
-    /// Construct a new `Hasher` for the regular hash function.
-    pub fn new() -> Self {
-        Self::new_internal(IV, 0)
-    }
-
-    /// Construct a new `Hasher` for the keyed hash function.
-    pub fn new_keyed(key: &[u8; KEY_LEN]) -> Self {
-        let mut key_words = [0; 8];
-        words_from_little_endian_bytes(key, &mut key_words);
-        Self::new_internal(key_words, KEYED_HASH)
-    }
-
-    /// Construct a new `Hasher` for the key derivation function. The context
-    /// string should be hardcoded, globally unique, and application-specific.
-    pub fn new_derive_key(context: &[u8]) -> Self {
-        let mut context_hasher = Self::new_internal(IV, DERIVE_KEY_CONTEXT);
-        context_hasher.update(context);
-        let mut context_key = [0; KEY_LEN];
-        context_hasher.finalize(&mut context_key);
-        let mut context_key_words = [0; 8];
-        words_from_little_endian_bytes(&context_key, &mut context_key_words);
-        Self::new_internal(context_key_words, DERIVE_KEY_MATERIAL)
     }
 
     fn push_stack(&mut self, cv: [u32; 8]) {
@@ -327,14 +266,14 @@ impl Hasher {
         // `new_cv` onto the stack. The number of completed subtrees is given
         // by the number of trailing 0-bits in the new total number of chunks.
         while total_chunks & 1 == 0 {
-            new_cv = parent_cv(self.pop_stack(), new_cv, self.key_words, self.flags);
+            new_cv = parent_cv(self.pop_stack(), new_cv);
             total_chunks >>= 1;
         }
         self.push_stack(new_cv);
     }
 
     /// Add input to the hash state. This can be called any number of times.
-    pub fn update(&mut self, mut input: &[u8]) {
+    fn update(&mut self, mut input: &[u8]) {
         while !input.is_empty() {
             // If the current chunk is complete, finalize it and reset the
             // chunk state. More input is coming, so this chunk is not ROOT.
@@ -342,7 +281,7 @@ impl Hasher {
                 let chunk_cv = self.chunk_state.output().chaining_value();
                 let total_chunks = self.chunk_state.chunk_counter + 1;
                 self.add_chunk_chaining_value(chunk_cv, total_chunks);
-                self.chunk_state = ChunkState::new(self.key_words, total_chunks, self.flags);
+                self.chunk_state = ChunkState::new(total_chunks);
             }
 
             // Compress input bytes into the current chunk state.
@@ -353,8 +292,8 @@ impl Hasher {
         }
     }
 
-    /// Finalize the hash and write any number of output bytes.
-    pub fn finalize(&self, out_slice: &mut [u8]) {
+    /// Finalize the 32-byte context hash.
+    fn finalize(&self) -> [u8; OUT_LEN] {
         // Starting with the Output from the current chunk, compute all the
         // parent chaining values along the right edge of the tree, until we
         // have the root Output.
@@ -365,10 +304,14 @@ impl Hasher {
             output = parent_output(
                 self.cv_stack[parent_nodes_remaining],
                 output.chaining_value(),
-                self.key_words,
-                self.flags,
             );
         }
-        output.root_output_bytes(out_slice);
+        output.root_hash()
     }
+}
+
+pub fn context_key(context: &[u8]) -> [u8; OUT_LEN] {
+    let mut hasher = Hasher::new();
+    hasher.update(context);
+    hasher.finalize()
 }

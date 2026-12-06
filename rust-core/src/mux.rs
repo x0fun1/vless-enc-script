@@ -11,14 +11,12 @@ use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
-    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
     sync::{Semaphore, mpsc},
     task::{AbortHandle, JoinSet},
-    time::timeout,
 };
 use zeroize::Zeroizing;
 
@@ -167,6 +165,7 @@ async fn tcp_stream(
     activity: Arc<Activity>,
 ) -> Result<()> {
     let socket = forward::connect_tcp(&target, &limits).await?;
+    let downlink_activity = Activity::new();
     let (mut read, mut write) = socket.into_split();
     let up = async {
         while let Some(data) = incoming.recv().await {
@@ -196,15 +195,15 @@ async fn tcp_stream(
                 .send(Zeroizing::new(response(id, &buffer[..n], None)))
                 .await?;
             activity.touch();
+            downlink_activity.touch();
         }
     };
     tokio::pin!(up, down);
     tokio::select! {
         r = &mut up => {
             r.context("proxy/freedom: failed to process request")?;
-            timeout(Duration::from_secs(limits.half_close_timeout_secs), &mut down)
+            downlink_activity.drain_after_eof(&mut down, limits.half_close_timeout_secs, "Mux downlink")
                 .await
-                .context("Mux half-close timeout")?
                 .context("proxy/freedom: failed to process response")?;
         },
         r = &mut down => r.context("proxy/freedom: failed to process response")?,
@@ -331,7 +330,7 @@ pub async fn serve(
                             let destination = target.to_string();
                             let output = out.clone(); let settings = limits.clone(); let activity = activity.clone();
                             let id = f.id; let network = f.network;
-                            generation = generation.wrapping_add(1);
+                            generation = generation.checked_add(1).context("Mux generation counter exhausted")?;
                             let version = generation;
                             let task = tasks.spawn(async move {
                                 let _permit = permit;
@@ -368,6 +367,106 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    proptest! {
+        #[test]
+        fn completion_removes_only_the_matching_stream_generation(
+            id in any::<u16>(), completion_id in any::<u16>(),
+            generation in any::<u64>(), completion_generation in any::<u64>(),
+            matching_id in any::<bool>(), matching_generation in any::<bool>(),
+        ) {
+            let completion_id = if matching_id {
+                id
+            } else {
+                completion_id
+            };
+            let completion_generation = if matching_generation {
+                generation
+            } else {
+                completion_generation
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut tasks = JoinSet::<()>::new();
+                let task = tasks.spawn(std::future::pending());
+                let (sender, _) = mpsc::channel(1);
+                let mut streams = HashMap::new();
+                streams.insert(
+                    id,
+                    Stream {
+                        sender,
+                        task,
+                        generation,
+                    },
+                );
+                reap_stream(&mut streams, completion_id, completion_generation);
+                assert_eq!(
+                    streams.contains_key(&id),
+                    id != completion_id || generation != completion_generation
+                );
+            });
+        }
+    }
+    #[tokio::test]
+    async fn half_closed_mux_stream_preserves_active_downlink() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (upload, incoming) = mpsc::channel(2);
+        upload
+            .send(Upload {
+                target: None,
+                payload: Zeroizing::new(b"upload".to_vec()),
+            })
+            .await
+            .unwrap();
+        drop(upload);
+        let (output, mut packets) = mpsc::channel(2);
+        let destination = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            socket.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, b"upload");
+            for payload in [b"delayed ".as_slice(), b"response"] {
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                socket.write_all(payload).await.unwrap();
+            }
+        };
+        let forwarding = tcp_stream(
+            17,
+            Target {
+                host: address.ip().to_string(),
+                port: address.port(),
+            },
+            incoming,
+            output,
+            Limits {
+                allow_private_destinations: true,
+                half_close_timeout_secs: 1,
+                ..Limits::default()
+            },
+            Activity::new(),
+        );
+        let receiving = async {
+            let mut response = Vec::new();
+            while let Some(packet) = packets.recv().await {
+                response.extend_from_slice(&packet[8..]);
+            }
+            assert_eq!(response, b"delayed response");
+        };
+        timeout(Duration::from_secs(3), async {
+            let (_, forwarded, _) = tokio::join!(destination, forwarding, receiving);
+            forwarded.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn old_completion_does_not_remove_reused_session_id() {
         let mut tasks = JoinSet::<()>::new();
