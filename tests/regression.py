@@ -149,6 +149,21 @@ class DeploymentInstallerTests(unittest.TestCase):
         self.assertIn("prefer-ipv4.sh", source)
         self.assertIn('nodes/%i/config.json', (ROOT / "rust-core/systemd/vless-rust@.service").read_text())
 
+    def test_install_success_reports_the_validated_core_version(self):
+        installer = (ROOT / "rust-core/install.sh").read_text(encoding="utf-8")
+        message = next(line for line in installer.splitlines() if line.startswith("printf 'Installed "))
+        rng = random.Random(310)
+        versions = [PACKAGE_VERSION] + [".".join(str(rng.randrange(100)) for _ in range(3)) for _ in range(5)]
+        for version in versions:
+            with self.subTest(version=version):
+                core_version = f"vless-rust {version} reference Xray-core v26.11.9"
+                result = subprocess.run(
+                    [BASH, "-c", message], capture_output=True, text=True, timeout=15,
+                    env=os.environ | {"core_version": core_version},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(result.stdout.startswith(f"Installed {core_version},"), result.stdout)
+
     def test_node_logs_share_persistent_rolling_retention(self):
         legacy = (ROOT / "rust-core/systemd/vless-rust.service").read_text()
         template = (ROOT / "rust-core/systemd/vless-rust@.service").read_text()

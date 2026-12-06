@@ -2,7 +2,7 @@
 
 独立 Rust 实现的 VLESS Encryption 核心，协议参照 Xray-core `v26.11.9`。支持 TCP、UDP、Mux、XUDP；另提供**实验性的 XTLS Vision（直连 TCP）**和 **REALITY + VLESS Encryption**，REALITY 可选 ML-DSA-65 证书证明。不启动或嵌入 Go Xray。客户端必须支持 VLESS Encryption 的 `encryption` 参数。
 
-当前版本为 **0.3.9**。普通 TCP 和 Mux TCP 的首次出站拨号失败后，服务端等待 50 毫秒再重试。所有节点共享独立的 systemd 日志命名空间，安装器设置约 24 小时滚动保留。
+当前版本为 **0.3.10**。普通 TCP 和 Mux TCP 的首次出站拨号失败后，服务端等待 50 毫秒再重试。所有节点共享独立的 systemd 日志命名空间，安装器设置约 24 小时滚动保留。
 
 > 菜单提供两类节点，均使用 ML-KEM-768 + X25519 混合密钥交换，Encryption 认证固定为 ML-KEM-768。类型 1 为普通 Encryption，类型 2 为 REALITY + Vision，后者可选择额外 ML-DSA-65 证明（默认关闭）。历史版本已在 Windows localhost 对 Xray-core v26.11.9 完成 30 个官方客户端变体互通，并在 Debian 13 上通过 30 组组合互通及三种 systemd 节点访问 `www.nvidia.com`。ML-DSA-65 另覆盖正确 / 错误验证密钥。Vision 日志只观测到 downlink Direct 转换，uplink Direct 与完整 TLS 指纹等价并未证明。REALITY 仅在已测 TLS 目标形态下复刻 ServerHello / 初始记录特征，不是完整指纹等价、抗探测保证或安全审计。ML-DSA-65 大证书可能导致部分目标的记录长度无法匹配。其他公网目标、长时运行和独立安全审计仍待验证。
 
@@ -19,7 +19,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 脚本下载对应架构的预编译核心和同版本部署包，校验 SHA-256，安装核心、服务模板、`venc` 和 IPv4 设置脚本，随后进入菜单。**安装本身不生成节点、UUID、密钥或客户端链接，也不会覆盖已有节点。** 服务器不需要 Rust/Cargo，不进行编译。
 
 ```text
-VLESS+ENC 多节点管理 v0.3.9
+VLESS+ENC 多节点管理 v0.3.10
 1. 创建节点
 2. 删除指定节点
 3. 显示节点信息

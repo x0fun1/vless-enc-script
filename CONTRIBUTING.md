@@ -1,6 +1,6 @@
 # 开发与仓库维护
 
-当前包版本为 **0.3.9**。实际执行过的检查及平台限制见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)。历史 Debian / systemd 结果适用于文中记录的源代码和二进制。
+当前包版本为 **0.3.10**。实际执行过的检查及平台限制见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)。历史 Debian / systemd 结果适用于文中记录的源代码和二进制。
 
 ## 仓库地图
 

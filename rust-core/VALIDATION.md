@@ -192,3 +192,11 @@ v0.3.4 部署时，日志保留 oneshot 服务未能启动，安装器因此回�
 - 最终 `0.3.9` 二进制通过 21 项 CLI 回归，1 项 Unix 权限与属主检查在 Windows 跳过；通过官方 Xray v26.11.9 的 6 组 quick 互通，包含普通 Encryption、plain Vision、REALITY + Vision 和 random ML-DSA-65。功能候选的 53 组完整互通矩阵见上一节。
 - Z3 4.15.4.0 的 19 个模型证明与 4 个反例均符合预期，每组前提检查为可满足。
 - Windows release 二进制 SHA-256 为 `d56e51e3fe21822ad1917f9a1fa3ce8b4e9c941e917302ba0e23c8181b817f0d`。Linux 两架构构建、Unix 权限及 systemd 单元静态检查由发布工作流执行，本地尚未运行该版本的 Linux/systemd 实机升级。
+
+## 2026-12-06 v0.3.10 安装版本提示修正（Windows）
+
+v0.3.9 发布后核验发现，本地安装器的成功提示仍写死为 `0.3.7`。安装器现在保存已校验核心返回的完整版本字符串，并在安装完成时显示该值。新增回归对六组版本执行实际提示语句，覆盖后续升版。
+
+- 核心、两层安装器和菜单统一为 `0.3.10`，格式、locked release 构建、29 项部署 / 菜单回归、工作流 Bash 语法和版本门禁通过。
+- 最终 `0.3.10` 二进制通过 21 项 CLI 回归，1 项 Unix 权限检查在 Windows 跳过，官方 Xray v26.11.9 的普通 Encryption、plain Vision、REALITY + Vision、random ML-DSA-65 共 6 组 quick 互通通过。
+- Windows release 二进制 SHA-256 为 `0aac2f9f91c7e67e3b38822493ce010f221ea3471ba85f43a319bd8b47332461`。完整 Rust 测试、Clippy、Z3、Linux 权限和 systemd 静态校验在新 tag 的双架构工作流中执行，本轮尚未执行 Linux/systemd 实机升级。
