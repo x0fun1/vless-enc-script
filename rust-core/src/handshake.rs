@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 use crate::{
     config::{Appearance, EncryptionConfig, Limits},
-    crypto::{Aead, Algorithm, HeaderMask, header_mask},
+    crypto::{Aead, Algorithm, HeaderMask, header_mask, mask_from_key},
     expiring::ExpiringCache,
     record::{Reader, Writer},
 };
@@ -51,7 +51,8 @@ fn resume_requires_new_handshake(error: &anyhow::Error) -> bool {
 
 struct AuthKey {
     secret: Box<KemSecret>,
-    public: Vec<u8>,
+    public_mask_key: [u8; 32],
+    hash: blake3::Hash,
 }
 
 struct Session {
@@ -77,10 +78,11 @@ impl Server {
         let mut keys = Vec::new();
         for bytes in &config.keys {
             let secret = KemSecret::new_from_slice(bytes).context("ML-KEM seed")?;
-            let public = secret.encapsulation_key().to_bytes().to_vec();
+            let public = secret.encapsulation_key().to_bytes();
             keys.push(AuthKey {
                 secret: Box::new(secret),
-                public,
+                hash: blake3::hash(&public),
+                public_mask_key: blake3::derive_key("VLESS", &public),
             });
         }
         let relays_length = keys.len() * (AUTH_CIPHERTEXT_BYTES + 32) - 32;
@@ -108,10 +110,13 @@ impl Server {
     fn ticket(&self, pfs: Zeroizing<[u8; 64]>) -> [u8; 16] {
         let mut ticket = [0; 16];
         OsRng.fill_bytes(&mut ticket);
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         // Do not evict live tickets to make room: that interrupts a valid 0-RTT
         // client. Advertise 1-RTT when the bounded cache cannot accept a ticket.
         ticket[..2].copy_from_slice(&self.lifetime.to_be_bytes());
+        if self.lifetime == 0 {
+            return ticket;
+        }
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         if !sessions.insert(
             ticket,
             Session {
@@ -141,17 +146,24 @@ impl Server {
         Ok(united)
     }
 
-    pub async fn handshake<S>(&self, mut socket: S) -> Result<(Reader, Writer, bool)>
+    pub async fn handshake<S, R, W>(
+        &self,
+        mut socket: S,
+        split: impl FnOnce(S) -> (R, W),
+    ) -> Result<(Reader, Writer, bool)>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
     {
-        let mut hello = vec![0; 16 + self.relays_length];
+        // The relay and encrypted length are both fixed for this node.
+        let mut hello = vec![0; 16 + self.relays_length + 18];
         socket
             .read_exact(&mut hello)
             .await
             .context("read authentication relay")?;
         let iv: [u8; 16] = hello[..16].try_into()?;
-        let relays = &mut hello[16..];
+        let (relays, encrypted_length) = hello[16..].split_at_mut(self.relays_length);
         let mut offset = 0;
         let mut previous: Option<HeaderMask> = None;
         let mut nfs = Zeroizing::new([0; 32]);
@@ -160,7 +172,7 @@ impl Server {
                 mask.apply_keystream(&mut relays[offset..offset + 32]);
             }
             if self.appearance != Appearance::Native {
-                header_mask(&key.public, &iv)
+                mask_from_key(&key.public_mask_key, &iv)
                     .apply_keystream(&mut relays[offset..offset + AUTH_CIPHERTEXT_BYTES]);
             }
             let shared = Zeroizing::new(
@@ -173,8 +185,7 @@ impl Server {
                 let mut mask = header_mask(&nfs[..], &iv);
                 mask.apply_keystream(&mut relays[offset..offset + 32]);
                 ensure!(
-                    relays[offset..offset + 32]
-                        == blake3::hash(&self.keys[j + 1].public).as_bytes()[..],
+                    relays[offset..offset + 32] == self.keys[j + 1].hash.as_bytes()[..],
                     "authentication relay mismatch"
                 );
                 offset += 32;
@@ -182,26 +193,36 @@ impl Server {
             }
         }
 
-        let mut encrypted_length = vec![0; 18];
-        socket.read_exact(&mut encrypted_length).await?;
         let mut nfs_aead = Aead::new(&iv, &nfs[..], Algorithm::Aes);
-        let mut length_bytes = encrypted_length.clone();
+        let mut length_bytes: [u8; 18] = encrypted_length[..].try_into()?;
         if nfs_aead.open(&mut length_bytes, &[], None).is_err() {
             nfs_aead = Aead::new(&iv, &nfs[..], Algorithm::ChaCha);
-            length_bytes = encrypted_length;
+            length_bytes.copy_from_slice(encrypted_length);
             nfs_aead
                 .open(&mut length_bytes, &[], None)
                 .context("authentication key/cipher mismatch")?;
         }
         let length = u16::from_be_bytes(length_bytes[..2].try_into()?) as usize;
         let algorithm = nfs_aead.algorithm;
+        let finish = |socket, united: Zeroizing<Vec<u8>>, up, down, down_iv: &[u8; 16], resumed| {
+            let masked = self.appearance == Appearance::Random;
+            let up_mask = masked.then(|| header_mask(&united, &iv));
+            let down_mask = masked.then(|| header_mask(&united, down_iv));
+            let united = Arc::new(united);
+            let (read, write) = split(socket);
+            Ok((
+                Reader::new(read, up, up_mask, united.clone()),
+                Writer::new(write, down, down_mask, united),
+                resumed,
+            ))
+        };
         if length == 32 {
             ensure!(self.lifetime != 0, "0-RTT disabled");
-            let mut encrypted_ticket = vec![0; 32];
+            let mut encrypted_ticket = [0; 32];
             socket.read_exact(&mut encrypted_ticket).await?;
-            let ticket_context = encrypted_ticket.clone();
-            nfs_aead.open(&mut encrypted_ticket, &[], None)?;
-            let united = match self.resume(encrypted_ticket.as_slice().try_into()?, &nfs) {
+            let ticket_context = encrypted_ticket;
+            let len = nfs_aead.open(&mut encrypted_ticket, &[], None)?;
+            let united = match self.resume(encrypted_ticket[..len].try_into()?, &nfs) {
                 Ok(key) => key,
                 Err(e) => {
                     // A deliberately invalid record header causes official clients
@@ -218,25 +239,12 @@ impl Server {
             socket.write_all(&server_random).await?;
             let up = Aead::new(&ticket_context, &united, algorithm);
             let down = Aead::new(&server_random, &united, algorithm);
-            let (up_mask, down_mask) = if self.appearance == Appearance::Random {
-                (
-                    Some(header_mask(&united, &iv)),
-                    Some(header_mask(&united, &server_random)),
-                )
-            } else {
-                (None, None)
-            };
-            let united = Arc::new(united);
-            let (read, write) = tokio::io::split(socket);
-            return Ok((
-                Reader::new(read, up, up_mask, united.clone()),
-                Writer::new(write, down, down_mask, united),
-                true,
-            ));
+            return finish(socket, united, up, down, &server_random, true);
         }
 
         ensure!(length >= 1232, "hybrid public key exchange too short");
-        let mut peer_pfs = vec![0; length];
+        let mut peer_pfs = hello;
+        peer_pfs.resize(length, 0);
         socket.read_exact(&mut peer_pfs).await?;
         nfs_aead.open(&mut peer_pfs, &[], None)?;
         let kem = KemPublic::new_from_slice(&peer_pfs[..1184])
@@ -251,53 +259,35 @@ impl Server {
         let mut pfs = Zeroizing::new([0; 64]);
         pfs[..32].copy_from_slice(&mlkem_shared);
         pfs[32..].copy_from_slice(shared.as_bytes());
-        let mut server_pfs = ciphertext.to_vec();
-        server_pfs.extend_from_slice(PublicKey::from(&ephemeral).as_bytes());
+        let mut server_hello = Vec::with_capacity(1088 + 32 + 16 + 32 + 18 + 17);
+        server_hello.extend_from_slice(&ciphertext);
+        server_hello.extend_from_slice(PublicKey::from(&ephemeral).as_bytes());
         let mut united = Zeroizing::new(Vec::with_capacity(96));
         united.extend_from_slice(&pfs[..]);
         united.extend_from_slice(&nfs[..]);
         let up = Aead::new(&peer_pfs[..1216], &united, algorithm);
-        let mut down = Aead::new(&server_pfs, &united, algorithm);
+        let mut down = Aead::new(&server_hello, &united, algorithm);
         let ticket = self.ticket(pfs);
-        nfs_aead.seal(&mut server_pfs, &[], Some([255; 12]))?;
-        let mut encrypted_ticket = ticket.to_vec();
-        down.seal(&mut encrypted_ticket, &[], None)?;
+        nfs_aead.seal(&mut server_hello, 0, &[], Some([255; 12]))?;
         // Minimum valid encrypted padding = 18-byte length plus a tagged byte.
-        // Fixed small padding avoids extra allocations and sleeps; configurable
-        // traffic shaping can be added independently of the record protocol.
-        let mut pad_len = 17u16.to_be_bytes().to_vec();
-        down.seal(&mut pad_len, &[], None)?;
-        let mut pad = vec![0];
+        let mut pad = [0];
         OsRng.fill_bytes(&mut pad);
-        down.seal(&mut pad, &[], None)?;
-        let mut server_hello = server_pfs;
-        server_hello.extend_from_slice(&encrypted_ticket);
-        server_hello.extend_from_slice(&pad_len);
-        server_hello.extend_from_slice(&pad);
+        for field in [ticket.as_slice(), &17u16.to_be_bytes(), &pad] {
+            let offset = server_hello.len();
+            server_hello.extend_from_slice(field);
+            down.seal(&mut server_hello, offset, &[], None)?;
+        }
         socket.write_all(&server_hello).await?;
-        let mut client_pad_len = vec![0; 18];
+        let mut client_pad_len = [0; 18];
         socket.read_exact(&mut client_pad_len).await?;
         nfs_aead.open(&mut client_pad_len, &[], None)?;
         let client_pad_len = u16::from_be_bytes(client_pad_len[..2].try_into()?) as usize;
         ensure!(client_pad_len >= 16, "invalid client padding length");
-        let mut client_pad = vec![0; client_pad_len];
+        let mut client_pad = peer_pfs;
+        client_pad.resize(client_pad_len, 0);
         socket.read_exact(&mut client_pad).await?;
         nfs_aead.open(&mut client_pad, &[], None)?;
-        let (up_mask, down_mask) = if self.appearance == Appearance::Random {
-            (
-                Some(header_mask(&united, &iv)),
-                Some(header_mask(&united, &ticket)),
-            )
-        } else {
-            (None, None)
-        };
-        let united = Arc::new(united);
-        let (read, write) = tokio::io::split(socket);
-        Ok((
-            Reader::new(read, up, up_mask, united.clone()),
-            Writer::new(write, down, down_mask, united),
-            false,
-        ))
+        finish(socket, united, up, down, &ticket, false)
     }
 }
 

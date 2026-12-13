@@ -5,36 +5,63 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use socket2::{SockRef, TcpKeepalive};
 use std::{
+    borrow::Cow,
+    cell::RefCell,
     fmt,
-    future::Future,
+    future::{Future, poll_fn},
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::atomic::{AtomicU64, Ordering},
+    task::{Poll, ready},
     time::Duration,
 };
 use subtle::ConstantTimeEq;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt, ReadBuf},
     net::{TcpStream, UdpSocket, lookup_host},
     time::{Instant, sleep, sleep_until, timeout},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
-#[derive(Clone, Debug)]
-pub struct Target {
-    pub host: String,
-    pub port: u16,
+#[derive(Debug, PartialEq, Eq)]
+pub enum Target {
+    Address(SocketAddr),
+    Domain(String, u16),
+}
+
+impl Target {
+    // VLESS and Mux share the same address encoding. Mux metadata can
+    // include more fields after the address, so consume just its prefix.
+    pub fn parse(port: u16, kind: u8, bytes: &[u8]) -> Result<Self> {
+        ensure!(port != 0, "invalid destination port");
+        let ip = match kind {
+            1 => IpAddr::V4(Ipv4Addr::from(
+                *bytes.first_chunk().context("short IPv4 address")?,
+            )),
+            3 => IpAddr::V6(Ipv6Addr::from(
+                *bytes.first_chunk().context("short IPv6 address")?,
+            )),
+            2 => {
+                let (&len, bytes) = bytes.split_first().context("missing domain length")?;
+                let name = bytes.get(..len as usize).context("short domain")?;
+                ensure!(len != 0 && !name.contains(&0), "invalid destination domain");
+                let host = std::str::from_utf8(name).context("invalid destination domain")?;
+                match host.parse() {
+                    Ok(ip) => ip,
+                    Err(_) => return Ok(Self::Domain(host.to_owned(), port)),
+                }
+            }
+            _ => bail!("invalid address type"),
+        };
+        Ok(Self::Address(SocketAddr::new(ip, port)))
+    }
 }
 
 impl fmt::Display for Target {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.host.parse::<Ipv6Addr>().is_ok() {
-            write!(formatter, "[{}]:{}", self.host, self.port)
-        } else {
-            write!(formatter, "{}:{}", self.host, self.port)
+        match self {
+            Self::Address(addr) => addr.fmt(formatter),
+            Self::Domain(host, port) => write!(formatter, "{host}:{port}"),
         }
     }
 }
@@ -60,8 +87,8 @@ fn read_varint(bytes: &[u8], position: &mut usize) -> Result<u64> {
     bail!("overlong VLESS addons varint")
 }
 
-fn parse_addons(bytes: &[u8]) -> Result<String> {
-    let mut flow = String::new();
+fn parse_addons(bytes: &[u8]) -> Result<&str> {
+    let mut flow = "";
     let mut position = 0;
     while position < bytes.len() {
         let key = read_varint(bytes, &mut position)?;
@@ -87,8 +114,7 @@ fn parse_addons(bytes: &[u8]) -> Result<String> {
                 );
                 if field == 1 {
                     flow = std::str::from_utf8(&bytes[position..position + length])
-                        .context("VLESS flow must be UTF-8")?
-                        .to_owned();
+                        .context("VLESS flow must be UTF-8")?;
                 }
                 position += length;
             }
@@ -105,49 +131,31 @@ fn parse_addons(bytes: &[u8]) -> Result<String> {
     Ok(flow)
 }
 
-pub async fn read_target(reader: &mut Reader) -> Result<Target> {
+async fn read_target(reader: &mut Reader) -> Result<Target> {
     let port = reader.u16().await.context("failed to read request port")?;
-    let address_type = reader
+    let kind = reader
         .byte()
         .await
         .context("failed to read request address type")?;
-    let host = match address_type {
-        1 => {
-            let mut b = [0; 4];
-            reader
-                .read_exact(&mut b)
-                .await
-                .context("failed to read request IPv4 address")?;
-            Ipv4Addr::from(b).to_string()
-        }
+    let mut bytes = [0; 256];
+    let (range, context) = match kind {
+        1 => (0..4, "failed to read request IPv4 address"),
         2 => {
-            let n = reader
+            bytes[0] = reader
                 .byte()
                 .await
-                .context("failed to read request domain length")? as usize;
-            ensure!(n != 0, "empty destination domain");
-            let mut b = vec![0; n];
-            reader
-                .read_exact(&mut b)
-                .await
-                .context("failed to read request domain")?;
-            String::from_utf8(b).context("invalid destination domain")?
+                .context("failed to read request domain length")?;
+            (1..1 + bytes[0] as usize, "failed to read request domain")
         }
-        3 => {
-            let mut b = [0; 16];
-            reader
-                .read_exact(&mut b)
-                .await
-                .context("failed to read request IPv6 address")?;
-            Ipv6Addr::from(b).to_string()
-        }
+        3 => (0..16, "failed to read request IPv6 address"),
         _ => bail!("invalid request address type"),
     };
-    ensure!(
-        port != 0 && !host.as_bytes().contains(&0),
-        "invalid destination"
-    );
-    Ok(Target { host, port })
+    let end = range.end;
+    reader
+        .read_exact(&mut bytes[range])
+        .await
+        .context(context)?;
+    Target::parse(port, kind, &bytes[..end])
 }
 
 pub async fn request(reader: &mut Reader, config: &Config) -> Result<Request> {
@@ -221,25 +229,28 @@ pub fn configure_tcp(socket: &TcpStream, limits: &Limits) -> Result<()> {
     Ok(())
 }
 
-pub async fn resolve(target: &Target, limits: &Limits) -> Result<Vec<SocketAddr>> {
-    if let Ok(ip) = target.host.parse::<IpAddr>() {
-        ensure!(
-            limits.allow_private_destinations || !crate::destination::private_ip(ip),
-            "private destination blocked"
-        );
-        return Ok(vec![SocketAddr::new(ip, target.port)]);
-    }
+pub async fn resolve<'a>(target: &'a Target, limits: &Limits) -> Result<Cow<'a, [SocketAddr]>> {
+    let (host, port) = match target {
+        Target::Address(addr) => {
+            ensure!(
+                limits.allow_private_destinations || !crate::destination::private_ip(addr.ip()),
+                "private destination blocked"
+            );
+            return Ok(Cow::Borrowed(std::slice::from_ref(addr)));
+        }
+        Target::Domain(host, port) => (host.as_str(), *port),
+    };
     ensure!(
-        limits.allow_private_destinations || !crate::destination::private_domain(&target.host),
+        limits.allow_private_destinations || !crate::destination::private_domain(host),
         "private destination domain blocked"
     );
     let addresses = timeout(
         Duration::from_secs(limits.connect_timeout_secs),
-        lookup_host((target.host.as_str(), target.port)),
+        lookup_host((host, port)),
     )
     .await
     .context("DNS lookup timeout")?
-    .with_context(|| format!("failed to get IP address for domain {}", target.host))?;
+    .with_context(|| format!("failed to get IP address for domain {host}"))?;
     let mut addresses = addresses.take(64).peekable();
     ensure!(addresses.peek().is_some(), "DNS returned no addresses");
     let addresses: Vec<_> = addresses
@@ -249,7 +260,7 @@ pub async fn resolve(target: &Target, limits: &Limits) -> Result<Vec<SocketAddr>
         !addresses.is_empty(),
         "private destination blocked (all DNS results)"
     );
-    Ok(addresses)
+    Ok(Cow::Owned(addresses))
 }
 
 async fn staggered_connect<T>(
@@ -307,21 +318,26 @@ pub async fn connect_tcp(target: &Target, limits: &Limits) -> Result<TcpStream> 
     let addresses = resolve(target, limits)
         .await
         .with_context(|| format!("proxy/freedom: failed to open connection to tcp:{target}"))?;
-    let prefer_ipv4 = addresses[0].is_ipv4();
-    let (primary, fallback): (Vec<_>, Vec<_>) = addresses
-        .into_iter()
-        .partition(|a| a.is_ipv4() == prefer_ipv4);
-    // Only dial again while the client request is still waiting to be forwarded.
-    let primary = primary.as_slice();
-    let fallback = fallback.as_slice();
-    let dial = || async move {
-        let connect = TcpStream::connect(primary);
-        if fallback.is_empty() {
-            connect.await
+    // Iterate the validated addresses in resolver order without copying
+    // or allocating a second list on each dial and retry.
+    let addresses = addresses.as_ref();
+    let ipv4 = addresses[0].is_ipv4();
+    let dual_stack = addresses.iter().any(|a| a.is_ipv4() != ipv4);
+    let family = |v4| async move {
+        let mut last = None;
+        for &address in addresses.iter().filter(|a| a.is_ipv4() == v4) {
+            match TcpStream::connect(address).await {
+                Ok(socket) => return Ok(socket),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.expect("only dial a nonempty address family"))
+    };
+    let dial = || async {
+        if dual_stack {
+            staggered_connect(family(ipv4), family(!ipv4)).await
         } else {
-            // Preserve DNS order within each family. A slow IPv6 (or IPv4)
-            // connect must not consume the whole budget for the other family.
-            staggered_connect(connect, TcpStream::connect(fallback)).await
+            family(ipv4).await
         }
     };
     let socket = timeout(
@@ -341,11 +357,11 @@ pub struct Activity {
     last: AtomicU64,
 }
 impl Activity {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new() -> Self {
+        Self {
             epoch: Instant::now(),
             last: AtomicU64::new(0),
-        })
+        }
     }
     pub fn touch(&self) {
         self.last
@@ -392,24 +408,23 @@ pub async fn tcp(
     mut writer: Writer,
     target: Target,
     limits: &Limits,
-    activity: Arc<Activity>,
 ) -> Result<()> {
-    let socket = connect_tcp(&target, limits).await?;
+    let activity = Activity::new();
+    let mut socket = connect_tcp(&target, limits).await?;
     writer
         .write_response_header()
         .await
         .context("proxy/vless/inbound: failed to encode response header")?;
     let forwarding_started = Instant::now();
-    let (mut read, mut write) = socket.into_split();
+    let (mut read, mut write) = socket.split();
     let up = async {
         let result: Result<()> = async {
-            let mut buffer = Zeroizing::new(vec![0; RECORD_PAYLOAD]);
             loop {
-                let n = reader
-                    .read_some(&mut buffer)
+                let chunk = reader
+                    .read_chunk(usize::MAX)
                     .await
                     .context("read from client")?;
-                if n == 0 {
+                if chunk.is_empty() {
                     write
                         .shutdown()
                         .await
@@ -417,7 +432,7 @@ pub async fn tcp(
                     return Ok(());
                 }
                 write
-                    .write_all(&buffer[..n])
+                    .write_all(chunk)
                     .await
                     .context("write to destination")?;
                 activity.touch();
@@ -428,7 +443,7 @@ pub async fn tcp(
     };
     let down = async {
         let result: Result<()> = async {
-            let mut buffer = Zeroizing::new(vec![0; RECORD_PAYLOAD]);
+            let mut buffer = Zeroizing::new(vec![0; 2048]);
             loop {
                 let n = read.read(&mut buffer).await.with_context(|| {
                     let idle = activity
@@ -446,10 +461,9 @@ pub async fn tcp(
                     .await
                     .context("write to client")?;
                 activity.touch();
-                // Grow only for sustained bulk traffic; idle and small streams
-                // retain the initial 8 KiB buffer. At most four records per write.
+                // Small streams keep 2 KiB. Bulk writes still batch up to four records.
                 if n == buffer.len() && buffer.len() < 4 * RECORD_PAYLOAD {
-                    let capacity = buffer.len() * 2;
+                    let capacity = (buffer.len() * 2).max(RECORD_PAYLOAD);
                     buffer.resize(capacity, 0);
                 }
             }
@@ -467,13 +481,35 @@ pub async fn tcp(
     Ok(())
 }
 
+// A full-size UDP receive buffer per worker, allocated on first use. Only
+// the completed datagram can escape the poll, never the borrow or its bytes.
+pub async fn recv_datagram<T>(
+    socket: &UdpSocket,
+    mut handle: impl FnMut(SocketAddr, &[u8]) -> T,
+) -> io::Result<T> {
+    thread_local! {
+        static PACKET: RefCell<Vec<u8>> = RefCell::new(vec![0; 65536]);
+    }
+    poll_fn(|cx| {
+        ready!(socket.poll_recv_ready(cx))?;
+        PACKET.with_borrow_mut(|bytes| {
+            let mut buffer = ReadBuf::new(bytes);
+            let source = ready!(socket.poll_recv_from(cx, &mut buffer))?;
+            let result = handle(source, buffer.filled());
+            buffer.filled_mut().zeroize();
+            Poll::Ready(Ok(result))
+        })
+    })
+    .await
+}
+
 pub async fn udp(
     mut reader: Reader,
     mut writer: Writer,
     target: Target,
     limits: &Limits,
-    activity: Arc<Activity>,
 ) -> Result<()> {
+    let activity = Activity::new();
     let address = resolve(&target, limits)
         .await
         .with_context(|| format!("proxy/freedom: failed to open connection to udp:{target}"))?[0];
@@ -525,21 +561,21 @@ pub async fn udp(
     };
     let down = async {
         let result: Result<()> = async {
-            let mut buffer = Zeroizing::new(vec![0; 65536]);
+            let mut buffer = Zeroizing::new(Vec::new());
             loop {
-                let n = socket
-                    .recv(&mut buffer)
-                    .await
-                    .context("read UDP datagram from destination")?;
-                if n == 0 {
+                recv_datagram(&socket, |_, data| {
+                    buffer.clear();
+                    buffer.reserve(data.len() + 2);
+                    buffer.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                    buffer.extend_from_slice(data);
+                })
+                .await
+                .context("read UDP datagram from destination")?;
+                if buffer.len() == 2 {
                     continue;
                 }
                 writer
-                    .write_all(&(n as u16).to_be_bytes())
-                    .await
-                    .context("write UDP response length to client")?;
-                writer
-                    .write_all(&buffer[..n])
+                    .write_all(&buffer)
                     .await
                     .context("write UDP response to client")?;
                 activity.touch();
@@ -557,6 +593,79 @@ mod tests {
     use proptest::prelude::*;
     use std::{cell::OnceCell, future::ready};
     use tokio::net::TcpSocket;
+
+    #[tokio::test]
+    async fn address_forms_share_policy_and_keep_mux_trailers_out_of_hosts() {
+        let private = Target::Address("127.0.0.1:53".parse().unwrap());
+        for target in [
+            Target::parse(53, 1, &[127, 0, 0, 1, 7]).unwrap(),
+            Target::parse(53, 2, b"\x09127.0.0.1trailer").unwrap(),
+        ] {
+            assert_eq!(target, private);
+            assert!(resolve(&target, &Limits::default()).await.is_err());
+            let allowed = Limits {
+                allow_private_destinations: true,
+                ..Limits::default()
+            };
+            assert!(matches!(
+                resolve(&target, &allowed).await.unwrap(),
+                Cow::Borrowed(_)
+            ));
+        }
+        assert_eq!(
+            Target::parse(80, 2, b"\x03a.btail").unwrap().to_string(),
+            "a.b:80"
+        );
+        assert_eq!(
+            Target::parse(80, 3, &Ipv6Addr::LOCALHOST.octets())
+                .unwrap()
+                .to_string(),
+            "[::1]:80"
+        );
+        for (kind, bad) in [
+            (1, &[0; 3][..]),
+            (2, b""),
+            (2, b"\0"),
+            (2, b"\x02a"),
+            (2, b"\x02a\0"),
+            (2, b"\x01\xff"),
+            (3, &[0; 15]),
+            (9, &[]),
+        ] {
+            assert!(Target::parse(53, kind, bad).is_err());
+        }
+        assert!(Target::parse(0, 1, &[1; 4]).is_err());
+    }
+
+    #[tokio::test]
+    async fn shared_udp_scratch_preserves_datagrams_across_sockets_and_sizes() {
+        let bind = || UdpSocket::bind("127.0.0.1:0");
+        let a = bind().await.unwrap();
+        let b = bind().await.unwrap();
+        a.connect(b.local_addr().unwrap()).await.unwrap();
+        for size in [1, 1400, 65507, 0, 7] {
+            let bytes: Vec<_> = (0..size).map(|i| i as u8).collect();
+            a.send(&bytes).await.unwrap();
+            b.send_to(b"reply", a.local_addr().unwrap()).await.unwrap();
+            let (from, data) = timeout(
+                Duration::from_secs(2),
+                recv_datagram(&b, |from, payload| (from, payload.to_vec())),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(from, a.local_addr().unwrap());
+            assert_eq!(data, bytes);
+            let reply = timeout(
+                Duration::from_secs(2),
+                recv_datagram(&a, |_, data| data.to_vec()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(reply, b"reply");
+        }
+    }
 
     proptest! {
         #[test]

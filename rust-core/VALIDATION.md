@@ -1,5 +1,7 @@
 # 验证记录
 
+2026-12-13 的 v0.3.11 性能对照在更新版本号前完成，按 SHA-256 区分程序。服务端性能、资源用量和互通结果见[本轮验证](../docs/SERVER_PERFORMANCE.md)。
+
 本文保留各轮验证的日期与源码范围。2026-11-25 未发布安全候选的结果见文末；历史发布结果不代表当前工作树已经在相同环境复测。
 
 以下基线日期：2026 年 11 月 22 日。环境：Windows-11-10.0.26300-SP0，Rust 1.100.0，官方 Xray-core v26.11.9（Go 1.27.3，windows/amd64）。
@@ -200,3 +202,10 @@ v0.3.9 发布后核验发现，本地安装器的成功提示仍写死为 `0.3.7
 - 核心、两层安装器和菜单统一为 `0.3.10`，格式、locked release 构建、29 项部署 / 菜单回归、工作流 Bash 语法和版本门禁通过。
 - 最终 `0.3.10` 二进制通过 21 项 CLI 回归，1 项 Unix 权限检查在 Windows 跳过，官方 Xray v26.11.9 的普通 Encryption、plain Vision、REALITY + Vision、random ML-DSA-65 共 6 组 quick 互通通过。
 - Windows release 二进制 SHA-256 为 `0aac2f9f91c7e67e3b38822493ce010f221ea3471ba85f43a319bd8b47332461`。完整 Rust 测试、Clippy、Z3、Linux 权限和 systemd 静态校验在新 tag 的双架构工作流中执行，本轮尚未执行 Linux/systemd 实机升级。
+
+## 2026-12-13 v0.3.11 发布前检查（Windows）
+
+- 核心、安装入口、本地安装器和管理菜单统一为 `0.3.11`。Windows x86_64 release 二进制的 SHA-256 为 `90f01fe2122af76a5ea19affcca86ba3c4539478318f8ba49a473a97aebe5019`。
+- 格式化、Clippy、locked 构建、83 项 Rust 测试、23 个 Z3 模型预期结果、30 项部署和菜单回归通过。CLI 与网络回归通过 21 项，Windows 跳过 1 项 Unix 权限检查。
+- 升版后对该二进制复测 Xray-core v26.11.9 的 12 组互通，覆盖普通 Encryption、Vision、REALITY + Vision、random REALITY + Vision + ML-DSA-65，以及八层中继。升版前同一功能代码的 216 种组合与对照数据见[服务端优化验证](../docs/SERVER_PERFORMANCE.md)。
+- 此处仅记录本地回环验证。Linux 两种架构的构建、单元静态校验和选定回归可在对应标签的 GitHub Actions 记录中核对。未在运行中的 Linux 服务器上执行本版升级。

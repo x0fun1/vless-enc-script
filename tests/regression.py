@@ -270,7 +270,12 @@ class ManagerTests(unittest.TestCase):
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def test_opening_menu_does_not_create_node(self):
-        result = self.run_menu("1\n0\n0\n")
+        home = self.run_menu("0\n").stdout
+        for group in ("N. 节点管理", "S. 服务与日志", "M. 系统维护"):
+            self.assertIn(group, home)
+        self.assertNotIn("5. 卸载", home)
+        self.assertNotIn("7. 重启", home)
+        result = self.run_menu("n\n0\nS\n0\nm\n0\n1\n0\n0\n")
         self.assertIn(f"VLESS+ENC 多节点管理 v{PACKAGE_VERSION}", result.stdout)
         self.assertIn("1. 创建节点", result.stdout)
         self.assertIn("7. 重启核心（所有运行中的节点）", result.stdout)
@@ -281,6 +286,18 @@ class ManagerTests(unittest.TestCase):
         self.assertNotIn("（实验性，X25519）", result.stdout)
         self.assertEqual(self.configs(), {})
         self.assertFalse(self.calls())
+
+    def test_submenus_scope_actions_and_return_home(self):
+        result = self.run_menu("N\n1\n1\n18443\ns\n4\n1\nS\n6\n1\nN\n3\n\n0\n")
+        self.assertIn("vless://", result.stdout)
+        self.assertEqual([c[0] for c in self.calls() if c[0] in ("stop", "start")], ["stop", "start"])
+        before = self.configs()
+        self.assertEqual(len(before), 1)
+        # Even a following 'y' must never uninstall from the service group.
+        result = self.run_menu("s\n5\ny\n0\nM\n5\nn\n0\n")
+        self.assertIn("请输入当前菜单中的选项", result.stderr)
+        self.assertEqual(self.configs(), before)
+        self.assertFalse(any(call[0] == "disable" for call in self.calls()))
 
     def test_restart_core_includes_legacy_and_skips_stopped_nodes(self):
         self.run_menu("1\n1\n18443\n1\n1\n18444\n4\n2\n0\n")
@@ -334,7 +351,7 @@ class ManagerTests(unittest.TestCase):
 
     def test_idle_prompt_exits_manager_and_releases_session(self):
         update = self.write_update_installer()
-        for inputs, expected in ((b"", None), (b"1\n", "VLESS + Encryption"), (b"10\n", "版本比较：一致")):
+        for inputs, expected in ((b"", None), (b"S\n", "0. 返回主菜单"), (b"1\n", "VLESS + Encryption"), (b"10\n", "版本比较：一致")):
             with self.subTest(inputs=inputs):
                 process = subprocess.Popen(
                     [BASH, str(MANAGER)], stdin=subprocess.PIPE,

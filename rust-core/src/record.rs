@@ -40,11 +40,12 @@ pub struct Reader {
     mask: Option<HeaderMask>,
     secret: Secret,
     buffer: Zeroizing<Vec<u8>>,
+    // Plaintext is offset..end. Bytes from next onward are still on the wire,
+    // possibly including a partial record or bytes after a Vision transition.
     offset: usize,
+    end: usize,
+    next: usize,
     vision: Option<VisionDecoder>,
-    direct_header: [u8; 5],
-    direct_header_len: usize,
-    direct_header_offset: usize,
     direct_body_remaining: usize,
 }
 
@@ -63,137 +64,131 @@ impl Reader {
             cipher,
             mask,
             secret,
-            buffer: Zeroizing::new(Vec::with_capacity(RECORD_PAYLOAD + 16)),
+            buffer: Zeroizing::new(Vec::new()),
             offset: 0,
+            end: 0,
+            next: 0,
             vision: None,
-            direct_header: [0; 5],
-            direct_header_len: 0,
-            direct_header_offset: 0,
             direct_body_remaining: 0,
         }
     }
 
     pub fn enable_vision(&mut self, uuid: [u8; 16], state: SharedState) -> Result<()> {
         ensure!(self.vision.is_none(), "Vision already enabled");
-        let pending = self.buffer[self.offset..].to_vec();
-        let mut decoder = VisionDecoder::new(uuid, state, true);
-        let decoded = decoder.decode(&pending)?;
-        self.buffer = Zeroizing::new(decoded.bytes);
-        self.offset = 0;
-        self.vision = Some(decoder);
+        self.vision = Some(VisionDecoder::new(uuid, state, true));
+        self.decode_vision()
+    }
+
+    fn decode_vision(&mut self) -> Result<()> {
+        if let Some(vision) = &mut self.vision
+            && !vision.finished()
+        {
+            let decoded = vision.decode(&self.buffer[self.offset..self.end])?;
+            self.end = self.offset + decoded.len();
+            self.buffer.splice(self.offset..self.next, decoded);
+            self.next = self.end;
+        }
         Ok(())
     }
 
-    async fn read_direct(&mut self, output: &mut [u8]) -> Result<usize> {
-        if self.mask.is_none() {
-            return Ok(self.socket.read(output).await?);
+    // Read as much as is already available, waiting only for the requested
+    // prefix. Compact a partial record only when it needs more bytes.
+    async fn fill(&mut self, required: usize) -> Result<bool> {
+        let available = self.buffer.len() - self.next;
+        if available >= required {
+            return Ok(true);
         }
-        let mut written = 0;
-        while written < output.len() {
-            if self.direct_header_len == 0 && self.direct_body_remaining == 0 {
-                let n = self.socket.read(&mut self.direct_header[..1]).await?;
-                if n == 0 {
-                    return Ok(written);
-                }
-                self.direct_header_len = n;
-                self.socket
-                    .read_exact(&mut self.direct_header[self.direct_header_len..])
-                    .await?;
-                self.direct_header_len = 5;
-                self.direct_body_remaining =
-                    decode_direct_header(&mut self.mask, &mut self.direct_header)?;
+        self.buffer.copy_within(self.next.., 0);
+        self.buffer.truncate(available);
+        self.next = 0;
+        let capacity = if required <= 512 && self.vision.is_none() {
+            512
+        } else {
+            required.max(RECORD_PAYLOAD + 21)
+        };
+        self.buffer.reserve_exact(capacity - available);
+        while self.buffer.len() < required {
+            if self.socket.read_buf(&mut *self.buffer).await? == 0 {
+                ensure!(self.buffer.is_empty(), "unexpected EOF in record");
+                return Ok(false);
             }
-            if self.direct_header_offset < self.direct_header_len {
-                let n = (output.len() - written)
-                    .min(self.direct_header_len - self.direct_header_offset);
-                output[written..written + n].copy_from_slice(
-                    &self.direct_header[self.direct_header_offset..self.direct_header_offset + n],
-                );
-                self.direct_header_offset += n;
-                written += n;
-                if self.direct_header_offset == 5 {
-                    self.direct_header_len = 0;
-                    self.direct_header_offset = 0;
-                }
-                continue;
-            }
-            if self.direct_body_remaining > 0 {
-                let available = (output.len() - written).min(self.direct_body_remaining);
-                let n = self
-                    .socket
-                    .read(&mut output[written..written + available])
-                    .await?;
-                if n == 0 {
+        }
+        Ok(true)
+    }
+
+    pub async fn read_chunk(&mut self, limit: usize) -> Result<&[u8]> {
+        while self.offset == self.end {
+            let direct = self.vision.as_ref().is_some_and(VisionDecoder::is_direct);
+            if direct && (self.mask.is_none() || self.direct_body_remaining > 0) {
+                if !self.fill(1).await? {
                     ensure!(
                         self.direct_body_remaining == 0,
                         "unexpected EOF in direct TLS record body"
                     );
-                    return Ok(written);
+                    return Ok(&[]);
                 }
-                self.direct_body_remaining -= n;
-                written += n;
-                // A short complete TLS record must reach the destination
-                // without waiting for another record to fill the caller buffer.
-                return Ok(written);
+                self.offset = self.next;
+                self.end = self.buffer.len();
+                if self.mask.is_some() {
+                    self.end = self.end.min(self.offset + self.direct_body_remaining);
+                    self.direct_body_remaining -= self.end - self.offset;
+                }
+                self.next = self.end;
+                break;
             }
-        }
-        Ok(written)
-    }
-
-    pub async fn read_some(&mut self, output: &mut [u8]) -> Result<usize> {
-        if output.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            if self.offset < self.buffer.len() {
-                let count = output.len().min(self.buffer.len() - self.offset);
-                output[..count].copy_from_slice(&self.buffer[self.offset..self.offset + count]);
-                self.offset += count;
-                return Ok(count);
-            }
-            if self.vision.as_ref().is_some_and(VisionDecoder::is_direct) {
-                return self.read_direct(output).await;
-            }
-            let mut header = [0; 5];
-            let n = self.socket.read(&mut header[..1]).await?;
-            if n == 0 {
+            if !self.fill(5).await? {
                 if let Some(vision) = &self.vision {
                     vision.finish()?;
                 }
-                return Ok(0);
+                return Ok(&[]);
             }
-            self.socket.read_exact(&mut header[1..]).await?;
+            let mut header: [u8; 5] = self.buffer[self.next..self.next + 5].try_into()?;
+            if direct {
+                self.direct_body_remaining = decode_direct_header(&mut self.mask, &mut header)?;
+                self.offset = self.next;
+                let body = self.next + 5;
+                self.buffer[self.offset..body].copy_from_slice(&header);
+                self.end = self.buffer.len().min(body + self.direct_body_remaining);
+                self.direct_body_remaining -= self.end - body;
+                self.next = self.end;
+                break;
+            }
             mask_header(&mut self.mask, &mut header);
             let length = u16::from_be_bytes([header[3], header[4]]) as usize;
             ensure!(
                 header[..3] == [23, 3, 3] && (17..=16640).contains(&length),
                 "invalid encrypted record header"
             );
-            self.buffer.resize(length, 0);
-            self.socket.read_exact(&mut self.buffer).await?;
+            self.fill(5 + length).await?;
+            self.offset = self.next + 5;
+            self.next = self.offset + length;
+            let data = &mut self.buffer[self.offset..self.next];
             let rekey = if self.cipher.nonce == [255; 12] {
                 let mut context = header.to_vec();
-                context.extend_from_slice(&self.buffer);
+                context.extend_from_slice(data);
                 Some(Aead::new(&context, &self.secret, self.cipher.algorithm))
             } else {
                 None
             };
-            self.cipher.open(&mut self.buffer, &header, None)?;
+            self.end = self.offset + self.cipher.open(data, &header, None)?;
             if let Some(cipher) = rekey {
                 self.cipher = cipher;
             }
-            self.offset = 0;
-            if let Some(vision) = self.vision.as_mut() {
-                let decoded = vision.decode(&self.buffer)?;
-                self.buffer = Zeroizing::new(decoded.bytes);
-            }
-            if self.buffer.is_empty() {
-                if self.vision.as_ref().is_some_and(VisionDecoder::is_direct) {
-                    return self.read_direct(output).await;
-                }
-                continue;
-            }
+            self.decode_vision()?;
         }
+        let start = self.offset;
+        self.offset += limit.min(self.end - start);
+        Ok(&self.buffer[start..self.offset])
+    }
+
+    pub async fn read_some(&mut self, output: &mut [u8]) -> Result<usize> {
+        if output.is_empty() {
+            return Ok(0);
+        }
+        let chunk = self.read_chunk(output.len()).await?;
+        let count = chunk.len();
+        output[..count].copy_from_slice(chunk);
+        Ok(count)
     }
 
     pub async fn read_exact(&mut self, mut output: &mut [u8]) -> Result<()> {
@@ -241,7 +236,7 @@ impl Writer {
             cipher,
             mask,
             secret,
-            buffer: Zeroizing::new(Vec::with_capacity(5 + RECORD_PAYLOAD + 16)),
+            buffer: Zeroizing::new(Vec::new()),
             vision: None,
             direct_header: [0; 5],
             direct_header_len: 0,
@@ -264,7 +259,9 @@ impl Writer {
             self.socket.write_all(payload).await?;
             return Ok(());
         }
-        let mut output = Zeroizing::new(Vec::with_capacity(payload.len() + 5));
+        let output = &mut self.buffer;
+        output.clear();
+        output.reserve_exact(payload.len() + 5);
         let mut position = 0;
         while position < payload.len() {
             if self.direct_body_remaining > 0 {
@@ -288,7 +285,7 @@ impl Writer {
             self.direct_header_len = 0;
         }
         if !output.is_empty() {
-            self.socket.write_all(&output).await?;
+            self.socket.write_all(output).await?;
         }
         Ok(())
     }
@@ -299,9 +296,10 @@ impl Writer {
                 self.write_direct(payload).await?;
                 return Ok(());
             }
-            let encoded = vision.encode(payload)?;
-            self.write_encrypted(&encoded.bytes).await?;
-            return Ok(());
+            if !vision.finished() {
+                let encoded = vision.encode(payload);
+                return self.write_encrypted(&encoded).await;
+            }
         }
         self.write_encrypted(payload).await
     }
@@ -309,17 +307,17 @@ impl Writer {
     async fn write_encrypted(&mut self, payload: &[u8]) -> Result<()> {
         for batch in payload.chunks(4 * RECORD_PAYLOAD) {
             self.buffer.clear();
-            for chunk in batch.chunks(RECORD_PAYLOAD) {
+            let chunks = batch.chunks(RECORD_PAYLOAD);
+            self.buffer.reserve_exact(batch.len() + 21 * chunks.len());
+            for chunk in chunks {
                 let offset = self.buffer.len();
                 let length = (chunk.len() + 16) as u16;
                 let mut header = [23, 3, 3, (length >> 8) as u8, length as u8];
                 self.buffer.extend_from_slice(&header);
                 self.buffer.extend_from_slice(chunk);
                 let rekey = self.cipher.nonce == [255; 12];
-                let tag = self
-                    .cipher
-                    .seal_record(&mut self.buffer[offset + 5..], &header)?;
-                self.buffer.extend_from_slice(&tag);
+                self.cipher
+                    .seal(&mut self.buffer, offset + 5, &header, None)?;
                 if rekey {
                     self.cipher =
                         Aead::new(&self.buffer[offset..], &self.secret, self.cipher.algorithm);
@@ -348,7 +346,7 @@ mod tests {
     use crate::{
         config::Limits,
         crypto::{Algorithm, derive_key, header_mask},
-        forward::{self, Activity, Target},
+        forward::{self, Target},
         vision::{Decoder as VisionDecoder, Encoder as VisionEncoder, SharedState},
     };
     use proptest::prelude::*;
@@ -490,7 +488,6 @@ mod tests {
                     server_reader,
                     server_writer,
                     &limits,
-                    Activity::new(),
                     Arc::new(tokio::sync::Semaphore::new(2)),
                 );
                 let client = async {
@@ -884,6 +881,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn coalesced_request_vision_and_direct_data_survive_read_ahead() {
+        let uuid = [0x33; 16];
+        let secret = Arc::new(Zeroizing::new(vec![0x42; 96]));
+        for masked in [false, true] {
+            let mask = || masked.then(|| header_mask(&[7; 32], &[9; 16]));
+            let mut sender_mask = mask();
+            let cipher = || Aead::new(b"UP", &secret, Algorithm::Aes);
+            let mut sender = cipher();
+            let mut wire = Vec::new();
+            // The request ends part way through the first encrypted record.
+            let mut first = vec![0x01];
+            first.extend_from_slice(&uuid[..8]);
+            let mut second = uuid[8..].to_vec();
+            second.extend_from_slice(&[2, 0, 1, 0, 1, 0xab, 0]);
+            for mut body in [first, second] {
+                let mut header = [23, 3, 3, 0, (body.len() + 16) as u8];
+                sender.seal(&mut body, 0, &header, None).unwrap();
+                mask_header(&mut sender_mask, &mut header);
+                wire.extend_from_slice(&header);
+                wire.extend_from_slice(&body);
+            }
+            let mut raw = [23, 3, 3, 0, 17];
+            mask_header(&mut sender_mask, &mut raw);
+            wire.extend_from_slice(&raw);
+            wire.extend([0xcd; 17]);
+            let mut reader =
+                Reader::new(std::io::Cursor::new(wire), cipher(), mask(), secret.clone());
+            assert_eq!(reader.byte().await.unwrap(), 1);
+            reader.enable_vision(uuid, SharedState::new()).unwrap();
+            let mut received = [0; 23];
+            reader.read_exact(&mut received).await.unwrap();
+            assert_eq!(&received[..6], &[0xab, 23, 3, 3, 0, 17]);
+            assert_eq!(&received[6..], &[0xcd; 17]);
+            assert!(reader.read_chunk(usize::MAX).await.unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn tiny_streams_keep_small_buffers_and_accept_maximum_record() {
+        let (_, mut writer, mut reader, _) = pair(Algorithm::Aes).await;
+        writer.write_all(b"x").await.unwrap();
+        assert_eq!(reader.byte().await.unwrap(), b'x');
+        assert!(reader.buffer.capacity() < RECORD_PAYLOAD);
+        assert!(writer.buffer.capacity() < RECORD_PAYLOAD);
+        let header = [23, 3, 3, 0x41, 0];
+        let mut body = vec![0x42; 16640 - 16];
+        writer.cipher.seal(&mut body, 0, &header, None).unwrap();
+        writer.socket.write_all(&header).await.unwrap();
+        writer.socket.write_all(&body).await.unwrap();
+        let plain = reader.read_chunk(usize::MAX).await.unwrap();
+        assert_eq!(plain, &[0x42; 16640 - 16]);
+    }
+
+    #[tokio::test]
     async fn invalid_header_is_rejected() {
         let (_, mut client, mut server, _) = pair(Algorithm::Aes).await;
         client.socket.write_all(&[0, 0, 0, 255, 255]).await.unwrap();
@@ -900,7 +951,7 @@ mod tests {
         let (_, mut client, mut server, _) = pair(Algorithm::Aes).await;
         let header = [23, 3, 3, 0, 17];
         let mut payload = vec![1];
-        client.cipher.seal(&mut payload, &header, None).unwrap();
+        client.cipher.seal(&mut payload, 0, &header, None).unwrap();
         payload[0] ^= 1;
         client.socket.write_all(&header).await.unwrap();
         client.socket.write_all(&payload).await.unwrap();
@@ -932,12 +983,8 @@ mod tests {
         let forwarding = forward::tcp(
             server_reader,
             server_writer,
-            Target {
-                host: address.ip().to_string(),
-                port: address.port(),
-            },
+            Target::Address(address),
             &limits,
-            Activity::new(),
         );
         let client = async {
             client_writer.write_all(b"upload").await.unwrap();

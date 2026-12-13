@@ -1,8 +1,6 @@
-//! BLAKE3 reference implementation, restricted to hashing binary KDF contexts.
+//! Adapted from the BLAKE3 reference implementation for one-shot binary KDF contexts.
 //! Section 5.1 of https://github.com/BLAKE3-team/BLAKE3-specs/blob/master/blake3.pdf
 //! describes the original. Material hashing uses the optimized blake3 crate.
-
-use core::cmp::min;
 
 const OUT_LEN: usize = 32;
 const BLOCK_LEN: usize = 64;
@@ -59,7 +57,7 @@ fn compress(
     counter: u64,
     block_len: u32,
     flags: u32,
-) -> [u32; 16] {
+) -> [u32; 8] {
     let counter_low = counter as u32;
     let counter_high = (counter >> 32) as u32;
     #[rustfmt::skip]
@@ -71,247 +69,64 @@ fn compress(
     ];
     let mut block = *block_words;
 
-    round(&mut state, &block); // round 1
-    permute(&mut block);
-    round(&mut state, &block); // round 2
-    permute(&mut block);
-    round(&mut state, &block); // round 3
-    permute(&mut block);
-    round(&mut state, &block); // round 4
-    permute(&mut block);
-    round(&mut state, &block); // round 5
-    permute(&mut block);
-    round(&mut state, &block); // round 6
-    permute(&mut block);
-    round(&mut state, &block); // round 7
-
-    for i in 0..8 {
-        state[i] ^= state[i + 8];
-        state[i + 8] ^= chaining_value[i];
+    round(&mut state, &block);
+    for _ in 1..7 {
+        permute(&mut block);
+        round(&mut state, &block);
     }
-    state
+    // Only the first eight output words are used for a 32-byte context key.
+    core::array::from_fn(|i| state[i] ^ state[i + 8])
 }
 
-fn first_8_words(compression_output: [u32; 16]) -> [u32; 8] {
-    compression_output[0..8].try_into().unwrap()
+fn block_words(bytes: &[u8; BLOCK_LEN]) -> [u32; 16] {
+    let (words, _) = bytes.as_chunks::<4>();
+    core::array::from_fn(|i| u32::from_le_bytes(words[i]))
 }
 
-fn words_from_little_endian_bytes(bytes: &[u8], words: &mut [u32]) {
-    debug_assert_eq!(bytes.len(), 4 * words.len());
-    for (four_bytes, word) in bytes.chunks_exact(4).zip(words) {
-        *word = u32::from_le_bytes(four_bytes.try_into().unwrap());
-    }
-}
-
-// Each chunk or parent node can produce either an 8-word chaining value or, by
-// setting the ROOT flag, any number of final output bytes. The Output struct
-// captures the state just prior to choosing between those two possibilities.
-struct Output {
-    input_chaining_value: [u32; 8],
-    block_words: [u32; 16],
-    counter: u64,
-    block_len: u32,
-    flags: u32,
-}
-
-impl Output {
-    fn chaining_value(&self) -> [u32; 8] {
-        first_8_words(compress(
-            &self.input_chaining_value,
-            &self.block_words,
-            self.counter,
-            self.block_len,
-            self.flags,
-        ))
-    }
-
-    fn root_hash(&self) -> [u8; OUT_LEN] {
-        let words = compress(
-            &self.input_chaining_value,
-            &self.block_words,
+// All callers already have the full context. The left subtree contains the
+// largest power-of-two number of chunks strictly smaller than the total.
+// Even the maximum wire context (16,645 bytes) needs only five splits.
+fn subtree(mut input: &[u8], counter: u64, root: u32) -> [u32; 8] {
+    if input.len() > CHUNK_LEN {
+        let mid = input.len().next_power_of_two() / 2;
+        let (left, right) = input.split_at(mid);
+        let mut parent = [0; 16];
+        parent[..8].copy_from_slice(&subtree(left, counter, 0));
+        parent[8..].copy_from_slice(&subtree(right, counter + (mid / CHUNK_LEN) as u64, 0));
+        return compress(
+            &IV,
+            &parent,
             0,
-            self.block_len,
-            self.flags | ROOT,
+            BLOCK_LEN as u32,
+            DERIVE_KEY_CONTEXT | PARENT | root,
         );
-        let mut hash = [0; OUT_LEN];
-        for (word, output) in words.iter().zip(hash.chunks_exact_mut(4)) {
-            output.copy_from_slice(&word.to_le_bytes());
-        }
-        hash
-    }
-}
-
-struct ChunkState {
-    chaining_value: [u32; 8],
-    chunk_counter: u64,
-    block: [u8; BLOCK_LEN],
-    block_len: u8,
-    blocks_compressed: u8,
-}
-
-impl ChunkState {
-    fn new(chunk_counter: u64) -> Self {
-        Self {
-            chaining_value: IV,
-            chunk_counter,
-            block: [0; BLOCK_LEN],
-            block_len: 0,
-            blocks_compressed: 0,
-        }
     }
 
-    fn len(&self) -> usize {
-        BLOCK_LEN * self.blocks_compressed as usize + self.block_len as usize
+    let mut cv = IV;
+    let mut flags = DERIVE_KEY_CONTEXT | CHUNK_START;
+    // Leave the last block (including an empty or full one) for CHUNK_END.
+    while input.len() > BLOCK_LEN {
+        let (block, rest) = input.split_first_chunk::<BLOCK_LEN>().unwrap();
+        cv = compress(&cv, &block_words(block), counter, BLOCK_LEN as u32, flags);
+        input = rest;
+        flags = DERIVE_KEY_CONTEXT;
     }
-
-    fn start_flag(&self) -> u32 {
-        if self.blocks_compressed == 0 {
-            CHUNK_START
-        } else {
-            0
-        }
-    }
-
-    fn update(&mut self, mut input: &[u8]) {
-        while !input.is_empty() {
-            // If the block buffer is full, compress it and clear it. More
-            // input is coming, so this compression is not CHUNK_END.
-            if self.block_len as usize == BLOCK_LEN {
-                let mut block_words = [0; 16];
-                words_from_little_endian_bytes(&self.block, &mut block_words);
-                self.chaining_value = first_8_words(compress(
-                    &self.chaining_value,
-                    &block_words,
-                    self.chunk_counter,
-                    BLOCK_LEN as u32,
-                    DERIVE_KEY_CONTEXT | self.start_flag(),
-                ));
-                self.blocks_compressed += 1;
-                self.block = [0; BLOCK_LEN];
-                self.block_len = 0;
-            }
-
-            // Copy input bytes into the block buffer.
-            let want = BLOCK_LEN - self.block_len as usize;
-            let take = min(want, input.len());
-            self.block[self.block_len as usize..][..take].copy_from_slice(&input[..take]);
-            self.block_len += take as u8;
-            input = &input[take..];
-        }
-    }
-
-    fn output(&self) -> Output {
-        let mut block_words = [0; 16];
-        words_from_little_endian_bytes(&self.block, &mut block_words);
-        Output {
-            input_chaining_value: self.chaining_value,
-            block_words,
-            counter: self.chunk_counter,
-            block_len: self.block_len as u32,
-            flags: DERIVE_KEY_CONTEXT | self.start_flag() | CHUNK_END,
-        }
-    }
-}
-
-fn parent_output(left_child_cv: [u32; 8], right_child_cv: [u32; 8]) -> Output {
-    let mut block_words = [0; 16];
-    block_words[..8].copy_from_slice(&left_child_cv);
-    block_words[8..].copy_from_slice(&right_child_cv);
-    Output {
-        input_chaining_value: IV,
-        block_words,
-        counter: 0,                  // Always 0 for parent nodes.
-        block_len: BLOCK_LEN as u32, // Always BLOCK_LEN (64) for parent nodes.
-        flags: PARENT | DERIVE_KEY_CONTEXT,
-    }
-}
-
-fn parent_cv(left_child_cv: [u32; 8], right_child_cv: [u32; 8]) -> [u32; 8] {
-    parent_output(left_child_cv, right_child_cv).chaining_value()
-}
-
-/// An incremental hasher that can accept any number of writes.
-struct Hasher {
-    chunk_state: ChunkState,
-    cv_stack: [[u32; 8]; 54], // Space for 54 subtree chaining values:
-    cv_stack_len: u8,         // 2^54 * CHUNK_LEN = 2^64
-}
-
-impl Hasher {
-    fn new() -> Self {
-        Self {
-            chunk_state: ChunkState::new(0),
-            cv_stack: [[0; 8]; 54],
-            cv_stack_len: 0,
-        }
-    }
-
-    fn push_stack(&mut self, cv: [u32; 8]) {
-        self.cv_stack[self.cv_stack_len as usize] = cv;
-        self.cv_stack_len += 1;
-    }
-
-    fn pop_stack(&mut self) -> [u32; 8] {
-        self.cv_stack_len -= 1;
-        self.cv_stack[self.cv_stack_len as usize]
-    }
-
-    // Section 5.1.2 of the BLAKE3 spec explains this algorithm in more detail.
-    fn add_chunk_chaining_value(&mut self, mut new_cv: [u32; 8], mut total_chunks: u64) {
-        // This chunk might complete some subtrees. For each completed subtree,
-        // its left child will be the current top entry in the CV stack, and
-        // its right child will be the current value of `new_cv`. Pop each left
-        // child off the stack, merge it with `new_cv`, and overwrite `new_cv`
-        // with the result. After all these merges, push the final value of
-        // `new_cv` onto the stack. The number of completed subtrees is given
-        // by the number of trailing 0-bits in the new total number of chunks.
-        while total_chunks & 1 == 0 {
-            new_cv = parent_cv(self.pop_stack(), new_cv);
-            total_chunks >>= 1;
-        }
-        self.push_stack(new_cv);
-    }
-
-    /// Add input to the hash state. This can be called any number of times.
-    fn update(&mut self, mut input: &[u8]) {
-        while !input.is_empty() {
-            // If the current chunk is complete, finalize it and reset the
-            // chunk state. More input is coming, so this chunk is not ROOT.
-            if self.chunk_state.len() == CHUNK_LEN {
-                let chunk_cv = self.chunk_state.output().chaining_value();
-                let total_chunks = self.chunk_state.chunk_counter + 1;
-                self.add_chunk_chaining_value(chunk_cv, total_chunks);
-                self.chunk_state = ChunkState::new(total_chunks);
-            }
-
-            // Compress input bytes into the current chunk state.
-            let want = CHUNK_LEN - self.chunk_state.len();
-            let take = min(want, input.len());
-            self.chunk_state.update(&input[..take]);
-            input = &input[take..];
-        }
-    }
-
-    /// Finalize the 32-byte context hash.
-    fn finalize(&self) -> [u8; OUT_LEN] {
-        // Starting with the Output from the current chunk, compute all the
-        // parent chaining values along the right edge of the tree, until we
-        // have the root Output.
-        let mut output = self.chunk_state.output();
-        let mut parent_nodes_remaining = self.cv_stack_len as usize;
-        while parent_nodes_remaining > 0 {
-            parent_nodes_remaining -= 1;
-            output = parent_output(
-                self.cv_stack[parent_nodes_remaining],
-                output.chaining_value(),
-            );
-        }
-        output.root_hash()
-    }
+    let mut last = [0; BLOCK_LEN];
+    last[..input.len()].copy_from_slice(input);
+    compress(
+        &cv,
+        &block_words(&last),
+        counter,
+        input.len() as u32,
+        flags | CHUNK_END | root,
+    )
 }
 
 pub fn context_key(context: &[u8]) -> [u8; OUT_LEN] {
-    let mut hasher = Hasher::new();
-    hasher.update(context);
-    hasher.finalize()
+    let words = subtree(context, 0, ROOT);
+    let mut hash = [0; OUT_LEN];
+    for (word, bytes) in words.iter().zip(hash.as_chunks_mut::<4>().0) {
+        *bytes = word.to_le_bytes();
+    }
+    hash
 }

@@ -15,14 +15,6 @@ const MAX_CONTENT: usize = MAX_FRAME - 21;
 const FILTER_PACKETS: i32 = 8;
 const SEED: [usize; 4] = [900, 500, 900, 256];
 
-#[derive(Default)]
-struct Direction {
-    remaining_command: i32,
-    remaining_content: i32,
-    remaining_padding: i32,
-    current_command: u8,
-}
-
 struct Traffic {
     packets_to_filter: i32,
     is_tls: bool,
@@ -187,19 +179,19 @@ impl Default for SharedState {
     }
 }
 
-pub struct Decoded {
-    pub bytes: Vec<u8>,
-}
-
 pub struct Decoder {
     uuid: [u8; 16],
     state: SharedState,
-    pending: Vec<u8>,
-    started: bool,
-    finished: bool,
-    direct: bool,
     uplink: bool,
-    direction: Direction,
+    // At most the initial UUID and a five-byte frame header span records.
+    // Content and padding are consumed as they arrive.
+    header: [u8; 21],
+    filled: usize,
+    first: bool,
+    command: u8,
+    content: usize,
+    padding: usize,
+    finished: bool,
 }
 
 impl Decoder {
@@ -207,153 +199,92 @@ impl Decoder {
         Self {
             uuid,
             state,
-            pending: Vec::new(),
-            started: false,
-            finished: false,
-            direct: false,
             uplink,
-            direction: Direction {
-                remaining_command: -1,
-                remaining_content: -1,
-                remaining_padding: -1,
-                current_command: 0,
-            },
+            header: [0; 21],
+            filled: 0,
+            first: true,
+            command: COMMAND_CONTINUE,
+            content: 0,
+            padding: 0,
+            finished: false,
         }
     }
 
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+
     pub fn is_direct(&self) -> bool {
-        self.direct
+        self.finished && self.command == COMMAND_DIRECT
     }
 
     pub fn finish(&self) -> Result<()> {
-        let at_frame_boundary = self.started
-            && self.pending.is_empty()
-            && self.direction.remaining_command == 5
-            && self.direction.remaining_content == 0
-            && self.direction.remaining_padding == 0;
         ensure!(
-            self.finished || (!self.started && self.pending.is_empty()) || at_frame_boundary,
+            self.filled == 0 && self.content == 0 && self.padding == 0,
             "unexpected EOF in XTLS Vision frame"
         );
         Ok(())
     }
 
-    pub fn decode(&mut self, input: &[u8]) -> Result<Decoded> {
-        if self.direct || self.finished {
-            return Ok(Decoded {
-                bytes: input.to_vec(),
-            });
+    pub fn decode(&mut self, mut input: &[u8]) -> Result<Vec<u8>> {
+        if self.finished {
+            return Ok(input.to_vec());
         }
-        self.pending.extend_from_slice(input);
         let mut output = Vec::new();
-        let mut pos = 0;
-        if !self.started {
-            let prefix_length = self.pending.len().min(self.uuid.len());
-            if self.pending[..prefix_length] != self.uuid[..prefix_length] {
-                self.finished = true;
-                output.extend_from_slice(&self.pending);
-                self.pending.clear();
-                return Ok(Decoded { bytes: output });
-            }
-            if self.pending.len() < 21 {
-                return Ok(Decoded { bytes: output });
-            }
-            self.started = true;
-            pos = 16;
-            self.direction.remaining_command = 5;
-        }
-
-        while pos < self.pending.len() {
-            if self.direction.remaining_command > 0 {
-                self.direction.current_command = match self.direction.remaining_command {
-                    5 => self.pending[pos],
-                    4 => {
-                        self.direction.remaining_content = (self.pending[pos] as i32) << 8;
-                        self.direction.current_command
-                    }
-                    3 => {
-                        self.direction.remaining_content |= self.pending[pos] as i32;
-                        self.direction.current_command
-                    }
-                    2 => {
-                        self.direction.remaining_padding = (self.pending[pos] as i32) << 8;
-                        self.direction.current_command
-                    }
-                    1 => {
-                        self.direction.remaining_padding |= self.pending[pos] as i32;
-                        self.direction.current_command
-                    }
-                    _ => self.direction.current_command,
-                };
-                self.direction.remaining_command -= 1;
-                pos += 1;
-                if self.direction.remaining_command == 0 {
-                    ensure!(
-                        self.direction.current_command <= COMMAND_DIRECT,
-                        "invalid XTLS Vision command"
-                    );
-                    ensure!(
-                        self.direction.remaining_content >= 0
-                            && self.direction.remaining_padding >= 0
-                            && (self.direction.remaining_content as usize)
-                                + (self.direction.remaining_padding as usize)
-                                <= MAX_CONTENT,
-                        "invalid XTLS Vision frame size"
-                    );
+        while !input.is_empty() {
+            if self.content == 0 && self.padding == 0 {
+                let needed = if self.first { 21 } else { 5 };
+                let n = (needed - self.filled).min(input.len());
+                self.header[self.filled..self.filled + n].copy_from_slice(&input[..n]);
+                self.filled += n;
+                input = &input[n..];
+                let prefix = self.filled.min(16);
+                if self.first && self.header[..prefix] != self.uuid[..prefix] {
+                    self.finished = true;
+                    output.extend_from_slice(&self.header[..self.filled]);
+                    output.extend_from_slice(input);
+                    self.filled = 0;
+                    return Ok(output);
                 }
-                continue;
-            }
-            if self.direction.remaining_content > 0 {
-                let n = (self.direction.remaining_content as usize).min(self.pending.len() - pos);
-                output.extend_from_slice(&self.pending[pos..pos + n]);
-                self.direction.remaining_content -= n as i32;
-                pos += n;
-                continue;
-            }
-            if self.direction.remaining_padding > 0 {
-                let n = (self.direction.remaining_padding as usize).min(self.pending.len() - pos);
-                self.direction.remaining_padding -= n as i32;
-                pos += n;
-                continue;
+                if self.filled < needed {
+                    break;
+                }
+                self.filled = 0;
+                self.first = false;
+                let h = &self.header[needed - 5..needed];
+                self.command = h[0];
+                self.content = u16::from_be_bytes([h[1], h[2]]) as usize;
+                self.padding = u16::from_be_bytes([h[3], h[4]]) as usize;
+                ensure!(
+                    self.command <= COMMAND_DIRECT,
+                    "invalid XTLS Vision command"
+                );
+                ensure!(
+                    self.content + self.padding <= MAX_CONTENT,
+                    "invalid XTLS Vision frame size"
+                );
             }
 
-            if self.direction.current_command == COMMAND_CONTINUE {
-                self.direction.remaining_command = 5;
-                continue;
-            }
-            self.finished = true;
-            self.direct = self.direction.current_command == COMMAND_DIRECT;
-            if self.direct {
-                self.state.mark_direct(self.uplink);
-            }
-            output.extend_from_slice(&self.pending[pos..]);
-            pos = self.pending.len();
-        }
-        self.pending.drain(..pos);
-        if !self.finished
-            && self.direction.remaining_command == 0
-            && self.direction.remaining_content <= 0
-            && self.direction.remaining_padding <= 0
-        {
-            if self.direction.current_command == COMMAND_CONTINUE {
-                self.direction.remaining_command = 5;
-            } else {
+            let n = self.content.min(input.len());
+            output.extend_from_slice(&input[..n]);
+            self.content -= n;
+            let skipped = self.padding.min(input.len() - n);
+            self.padding -= skipped;
+            input = &input[n + skipped..];
+            if self.content == 0 && self.padding == 0 && self.command != COMMAND_CONTINUE {
                 self.finished = true;
-                self.direct = self.direction.current_command == COMMAND_DIRECT;
-                if self.direct {
+                if self.is_direct() {
                     self.state.mark_direct(self.uplink);
                 }
+                output.extend_from_slice(input);
+                break;
             }
         }
         if !output.is_empty() {
             self.state.inspect(&output);
         }
-        Ok(Decoded { bytes: output })
+        Ok(output)
     }
-}
-
-pub struct Encoded {
-    pub bytes: Vec<u8>,
 }
 
 pub struct Encoder {
@@ -377,20 +308,17 @@ impl Encoder {
         }
     }
 
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+
     pub fn is_direct(&self) -> bool {
         self.direct
     }
 
-    pub fn encode(&mut self, input: &[u8]) -> Result<Encoded> {
-        if self.direct {
-            return Ok(Encoded {
-                bytes: input.to_vec(),
-            });
-        }
+    pub fn encode(&mut self, input: &[u8]) -> Vec<u8> {
         if self.finished || input.is_empty() {
-            return Ok(Encoded {
-                bytes: input.to_vec(),
-            });
+            return input.to_vec();
         }
         let (is_tls, tls12_or_above, enable_direct) = self.state.inspect(input);
         let complete_app_data =
@@ -452,7 +380,7 @@ impl Encoder {
         if self.direct {
             self.state.mark_direct(self.uplink);
         }
-        Ok(Encoded { bytes: output })
+        output
     }
 }
 
@@ -492,7 +420,7 @@ mod tests {
                 let mut decoder = Decoder::new(uuid, SharedState::new(), true);
                 let mut result = Vec::new();
                 for bytes in frame[..end].chunks(chunk) {
-                    result.extend(decoder.decode(bytes).unwrap().bytes);
+                    result.extend(decoder.decode(bytes).unwrap());
                 }
                 prop_assert_eq!(decoder.finish().is_ok(), end == frame.len());
                 if end == frame.len() {
@@ -508,10 +436,10 @@ mod tests {
         ) {
             let mut encoder = Encoder::new(uuid, SharedState::new(), true);
             let mut decoder = Decoder::new(uuid, SharedState::new(), true);
-            let frame = encoder.encode(&payload).unwrap();
+            let frame = encoder.encode(&payload);
             let mut result = Vec::new();
-            for bytes in frame.bytes.chunks(chunk) {
-                result.extend(decoder.decode(bytes).unwrap().bytes);
+            for bytes in frame.chunks(chunk) {
+                result.extend(decoder.decode(bytes).unwrap());
             }
             decoder.finish().unwrap();
             prop_assert_eq!(result, payload);
@@ -552,7 +480,7 @@ mod tests {
             let mut uuid = [0; 16];
             uuid[0] = payload[0].wrapping_add(1);
             let mut decoder = Decoder::new(uuid, SharedState::new(), false);
-            prop_assert_eq!(decoder.decode(&payload).unwrap().bytes, payload);
+            prop_assert_eq!(decoder.decode(&payload).unwrap(), payload);
             decoder.finish().unwrap();
         }
     }
@@ -570,7 +498,7 @@ mod tests {
             assert!(decoder.finish().is_err(), "accepted {length}-byte prefix");
         }
         let mut decoder = Decoder::new(uuid, SharedState::new(), true);
-        assert_eq!(decoder.decode(&frame).unwrap().bytes, [0xaa, 0xbb]);
+        assert_eq!(decoder.decode(&frame).unwrap(), [0xaa, 0xbb]);
         decoder.finish().unwrap();
     }
 
@@ -594,7 +522,7 @@ mod tests {
     #[test]
     fn short_non_vision_payload_is_forwarded_without_waiting_for_header() {
         let mut decoder = Decoder::new([0x42; 16], SharedState::new(), false);
-        assert_eq!(decoder.decode(b"ok").unwrap().bytes, b"ok");
+        assert_eq!(decoder.decode(b"ok").unwrap(), b"ok");
         decoder.finish().unwrap();
     }
 
@@ -604,10 +532,10 @@ mod tests {
         let mut encoder = Encoder::new(uuid, SharedState::new(), true);
         let mut decoder = Decoder::new(uuid, SharedState::new(), true);
         let payload = vec![0x5a; 19000];
-        let frame = encoder.encode(&payload).unwrap();
+        let frame = encoder.encode(&payload);
         let mut decoded = Vec::new();
-        for chunk in frame.bytes.chunks(37) {
-            decoded.extend_from_slice(&decoder.decode(chunk).unwrap().bytes);
+        for chunk in frame.chunks(37) {
+            decoded.extend_from_slice(&decoder.decode(chunk).unwrap());
         }
         assert_eq!(decoded, payload);
     }
@@ -634,11 +562,11 @@ mod tests {
             traffic.packets_to_filter = 0;
         }
         let record = [0x17, 0x03, 0x03, 0, 1, 0xaa];
-        let encoded = encoder.encode(&record).unwrap();
-        assert_eq!(encoded.bytes[16], COMMAND_DIRECT);
+        let encoded = encoder.encode(&record);
+        assert_eq!(encoded[16], COMMAND_DIRECT);
         let mut decoder = Decoder::new(uuid, SharedState::new(), true);
-        let decoded = decoder.decode(&encoded.bytes).unwrap();
-        assert_eq!(decoded.bytes, record);
+        let decoded = decoder.decode(&encoded).unwrap();
+        assert_eq!(decoded, record);
         assert!(decoder.is_direct());
     }
 

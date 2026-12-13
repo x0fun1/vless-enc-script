@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 umask 077
 
-VENC_VERSION="0.3.10"
+VENC_VERSION="0.3.11"
 
 # VENC_ROOT is useful for isolated regression tests; production defaults to /.
 PREFIX=${VENC_ROOT:-}
@@ -457,7 +457,7 @@ uninstall_core() {
     exit 0
 }
 main() {
-    local choice
+    local choice section=''
     require_root || return 1
     install -d -m 0750 -o root -g vless-rust "$CONFIG_DIR" || return 1
     # Serialize mutations, including port allocation, across manager sessions.
@@ -465,25 +465,38 @@ main() {
     flock -n 9 || { fail '另一个 venc 会话正在运行，请稍后重试。'; return 1; }
     if [[ ! -t 0 && -t 1 && -r /dev/tty ]]; then exec </dev/tty; fi
     while true; do
-        printf '\nVLESS+ENC 多节点管理 v%s\n' "$VENC_VERSION"
-        printf '1. 创建节点\n2. 删除指定节点\n3. 显示节点信息\n4. 停止指定节点\n5. 卸载核心和全部节点\n'
-        printf '6. 启动指定节点\n7. 重启核心（所有运行中的节点）\n8. 查看节点日志\n9. 查看节点状态\n10. 更新脚本并迁移旧版节点\n11. 设置 IPv4 优先（保留 IPv6）\n0. 退出\n'
-        read_prompt '请选择 [0-11]: ' choice || return 0
-        case "$choice" in
-            1) create_node || true ;;
-            2) delete_node || true ;;
-            3) show_node || true ;;
-            4) manage_service stop || true ;;
-            5) uninstall_core || true ;;
-            6) manage_service start || true ;;
-            7) restart_core || true ;;
-            8) manage_service logs || true ;;
-            9) manage_service status || true ;;
-            10) update_and_migrate || true ;;
-            11) enable_ipv4_preference || true ;;
-            0) return 0 ;;
-            *) fail '请输入菜单中的选项。' ;;
+        case "$section" in
+            N) printf '\n节点管理\n1. 创建节点\n3. 显示节点信息\n2. 删除指定节点\n' ;;
+            S) printf '\n服务与日志\n9. 查看节点状态\n8. 查看节点日志\n6. 启动指定节点\n4. 停止指定节点\n7. 重启核心（所有运行中的节点）\n' ;;
+            M) printf '\n系统维护\n10. 更新脚本并迁移旧版节点\n11. 设置 IPv4 优先（保留 IPv6）\n5. 卸载核心和全部节点\n' ;;
+            '')
+                printf '\nVLESS+ENC 多节点管理 v%s\n' "$VENC_VERSION"
+                printf 'N. 节点管理    创建、查看链接、删除\nS. 服务与日志  状态、日志、启停、重启\nM. 系统维护    更新迁移、IPv4 优先、卸载\n0. 退出\n'
+                printf '快捷键：1 创建，3 查看，原编号 1–11 均可直接使用。\n'
+                ;;
         esac
+        if [[ -n "$section" ]]; then printf '0. 返回主菜单\n'; fi
+        read_prompt '请选择：' choice || return 0
+        # Keep old numeric shortcuts at the top level only. A misplaced
+        # number in a submenu must not trigger actions from another group.
+        case "$section/$choice" in
+            /[NnSsMm]) section=${choice^^}; continue ;;
+            /0) return 0 ;;
+            */0) section=''; continue ;;
+            /1|N/1) create_node || true ;;
+            /3|N/3) show_node || true ;;
+            /2|N/2) delete_node || true ;;
+            /9|S/9) manage_service status || true ;;
+            /8|S/8) manage_service logs || true ;;
+            /6|S/6) manage_service start || true ;;
+            /4|S/4) manage_service stop || true ;;
+            /7|S/7) restart_core || true ;;
+            /10|M/10) update_and_migrate || true ;;
+            /11|M/11) enable_ipv4_preference || true ;;
+            /5|M/5) uninstall_core || true ;;
+            *) fail '请输入当前菜单中的选项。'; continue ;;
+        esac
+        section=''
     done
 }
 main "$@"

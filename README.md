@@ -2,7 +2,9 @@
 
 独立 Rust 实现的 VLESS Encryption 核心，协议参照 Xray-core `v26.11.9`。支持 TCP、UDP、Mux、XUDP；另提供**实验性的 XTLS Vision（直连 TCP）**和 **REALITY + VLESS Encryption**，REALITY 可选 ML-DSA-65 证书证明。不启动或嵌入 Go Xray。客户端必须支持 VLESS Encryption 的 `encryption` 参数。
 
-当前版本为 **0.3.10**。普通 TCP 和 Mux TCP 的首次出站拨号失败后，服务端等待 50 毫秒再重试。所有节点共享独立的 systemd 日志命名空间，安装器设置约 24 小时滚动保留。
+当前版本为 **0.3.11**。普通 TCP 和 Mux TCP 的首次出站拨号失败后，服务端等待 50 毫秒再重试。所有节点共享独立的 systemd 日志命名空间，安装器设置约 24 小时滚动保留。
+
+0.3.11 降低了 TCP、UDP 和 Mux 的内存开销，缩短了 REALITY 重复连接的等待时间。管理菜单按用途分组，保留原数字快捷键。性能对照、客户端互通范围及限制见[服务端优化验证](docs/SERVER_PERFORMANCE.md)。
 
 > 菜单提供两类节点，均使用 ML-KEM-768 + X25519 混合密钥交换，Encryption 认证固定为 ML-KEM-768。类型 1 为普通 Encryption，类型 2 为 REALITY + Vision，后者可选择额外 ML-DSA-65 证明（默认关闭）。历史版本已在 Windows localhost 对 Xray-core v26.11.9 完成 30 个官方客户端变体互通，并在 Debian 13 上通过 30 组组合互通及三种 systemd 节点访问 `www.nvidia.com`。ML-DSA-65 另覆盖正确 / 错误验证密钥。Vision 日志只观测到 downlink Direct 转换，uplink Direct 与完整 TLS 指纹等价并未证明。REALITY 仅在已测 TLS 目标形态下复刻 ServerHello / 初始记录特征，不是完整指纹等价、抗探测保证或安全审计。ML-DSA-65 大证书可能导致部分目标的记录长度无法匹配。其他公网目标、长时运行和独立安全审计仍待验证。
 
@@ -19,20 +21,23 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 脚本下载对应架构的预编译核心和同版本部署包，校验 SHA-256，安装核心、服务模板、`venc` 和 IPv4 设置脚本，随后进入菜单。**安装本身不生成节点、UUID、密钥或客户端链接，也不会覆盖已有节点。** 服务器不需要 Rust/Cargo，不进行编译。
 
 ```text
-VLESS+ENC 多节点管理 v0.3.10
-1. 创建节点
-2. 删除指定节点
-3. 显示节点信息
-4. 停止指定节点
-5. 卸载核心和全部节点
-6. 启动指定节点
-7. 重启核心（所有运行中的节点）
-8. 查看节点日志
-9. 查看节点状态
-10. 更新脚本并迁移旧版节点
-11. 设置 IPv4 优先（保留 IPv6）
+VLESS+ENC 多节点管理 v0.3.11
+N. 节点管理    创建、查看链接、删除
+S. 服务与日志  状态、日志、启停、重启
+M. 系统维护    更新迁移、IPv4 优先、卸载
 0. 退出
+快捷键：1 创建，3 查看，原编号 1–11 均可直接使用。
 ```
+
+菜单接受大小写字母。进入分类后按原编号操作，`0` 返回主菜单。主菜单也可直接输入下表中的数字。
+
+| 分类 | 可用编号 |
+| --- | --- |
+| N 节点管理 | 1 创建，3 显示节点信息和链接，2 删除指定节点 |
+| S 服务与日志 | 9 状态，8 日志，6 启动，4 停止，7 重启全部运行中的节点 |
+| M 系统维护 | 10 更新并迁移旧节点，11 设置 IPv4 优先，5 卸载核心和全部节点 |
+
+选择创建后再选择节点类型。
 
 - `1` 使用 VLESS + Encryption，回车默认选择此类型。
 - `2` 使用 VLESS + Encryption + Reality + XTLS Vision。
@@ -100,7 +105,7 @@ journalctl -u vless-rust@node-<ID> -f --no-pager
 
 局域网客户端可以使用服务器的内网地址连接本服务，是否可达取决于监听地址、防火墙及客户端认证。`limits.allow_private_destinations` 限制的是服务器向外连接的目标地址，不按客户端来源地址禁止局域网接入。
 
-本轮候选默认阻止代理请求及 REALITY fallback、目标握手采样和元数据探测连接内网、回环与特殊用途目标。确需访问内网目标时，可在配置中显式设置 `limits.allow_private_destinations: true`；这也允许未经认证的 REALITY fallback 连接配置的内网 target，须按该用途选择目标。指向本服务监听地址的 REALITY 循环转发仍会被拒绝。
+默认阻止代理请求及 REALITY fallback、目标握手采样和元数据探测连接内网、回环与特殊用途目标。确需访问内网目标时，可在配置中显式设置 `limits.allow_private_destinations: true`；这也允许未经认证的 REALITY fallback 连接配置的内网 target，须按该用途选择目标。指向本服务监听地址的 REALITY 循环转发仍会被拒绝。
 
 ## 本地构建与验证
 
@@ -126,4 +131,4 @@ python3 tools/interop.py --rust target/release/vless-rust --reality --vision --m
 python3 tools/regression.py
 ```
 
-互通测试使用固定的 Xray-core v26.11.9。Windows localhost 和 Debian 13 / `www.nvidia.com` 的结果不代表其他公网目标兼容或完整 fingerprint parity。已发布 v0.3.1 的二进制和部署包可由远程一键安装入口获取；2026-11-24 的 Debian 13 / systemd 记录属于该发布基线，不代表本轮候选已在 Linux 验证。核心尚未经过独立安全审计；实际验证记录见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)，审计缺口和报告流程见 [SECURITY.md](SECURITY.md)。仓库地图、Windows 前置条件和不可覆盖的版本发布流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+互通测试使用固定的 Xray-core v26.11.9。Windows localhost 和 Debian 13 / `www.nvidia.com` 的结果不代表其他公网目标兼容或完整 fingerprint parity。2026-11-24 的 Debian 13 / systemd 实机记录对应 v0.3.1，尚未在 v0.3.11 上复测实机升级。核心尚未经过独立安全审计；实际验证记录见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)，审计缺口和报告流程见 [SECURITY.md](SECURITY.md)。仓库地图、Windows 前置条件和不可覆盖的版本发布流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。

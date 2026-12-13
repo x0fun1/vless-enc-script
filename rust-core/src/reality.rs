@@ -40,6 +40,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpStream, lookup_host},
+    sync::OnceCell,
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector, server::TlsStream};
@@ -293,7 +294,14 @@ impl SupportedKxGroup for HybridGroup {
     }
 }
 
-type TargetProfileKey = (SocketAddr, Vec<u8>, Vec<Vec<u8>>);
+// Each Server accepts exactly one configured SNI.
+type TargetProfileKey = (SocketAddr, Vec<Vec<u8>>);
+type ProfileSlot = Arc<OnceCell<TargetTlsProfile>>;
+
+struct AuthenticatedHello {
+    auth: Zeroizing<Vec<u8>>,
+    alpn: Vec<Vec<u8>>,
+}
 
 pub struct Server {
     config: RealityConfig,
@@ -301,9 +309,9 @@ pub struct Server {
     sid: [u8; 8],
     signing_key: Arc<dyn rustls::sign::SigningKey>,
     cert_public: Vec<u8>,
-    mldsa_signing_key: Option<MlDsaSigningKey<MlDsa65>>,
+    mldsa_signing_key: Option<Arc<MlDsaSigningKey<MlDsa65>>>,
     seen: Mutex<crate::expiring::ExpiringCache<[u8; 32], ()>>,
-    target_profile_cache: Mutex<HashMap<TargetProfileKey, TargetTlsProfile>>,
+    target_profile_cache: Mutex<HashMap<TargetProfileKey, ProfileSlot>>,
     listen: std::net::SocketAddr,
     allow_private_destinations: bool,
 }
@@ -380,7 +388,7 @@ impl Server {
         let signing_key = rustls::crypto::ring::sign::any_supported_type(
             &PrivatePkcs8KeyDer::from(private.as_ref().to_vec()).into(),
         )?;
-        let mldsa_signing_key = config.mldsa65_signing_key()?;
+        let mldsa_signing_key = config.mldsa65_signing_key()?.map(Arc::new);
         let seen = crate::expiring::ExpiringCache::new(
             max_seen.max(1),
             Duration::from_secs(config.max_time_diff_secs * 2 + 1),
@@ -398,7 +406,7 @@ impl Server {
             allow_private_destinations,
         })
     }
-    fn authenticate(&self, hello: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    fn authenticate(&self, hello: &[u8]) -> Result<AuthenticatedHello> {
         let parsed = Hello::parse(hello)?;
         ensure!(
             parsed.server_name == self.config.server_name.as_bytes(),
@@ -447,7 +455,10 @@ impl Server {
                 seen.insert(id, (), Instant::now()),
                 "REALITY replay or replay cache full"
             );
-            return Ok(auth);
+            return Ok(AuthenticatedHello {
+                auth,
+                alpn: parsed.alpn,
+            });
         }
         bail!("REALITY authentication failed")
     }
@@ -537,12 +548,37 @@ impl Server {
         Ok(())
     }
 
-    pub async fn accept(&self, mut socket: TcpStream) -> Result<Option<TlsStream<Replay>>> {
+    // Concurrent cold handshakes for one target share its certificate probe.
+    // No lock is held across I/O. Failed/cancelled probes never fill a slot.
+    fn profile_slot(&self, key: &TargetProfileKey) -> ProfileSlot {
+        let mut cache = self
+            .target_profile_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.retain(|_, slot| match slot.get() {
+            Some(profile) => profile.observed_at.elapsed() < Duration::from_secs(600),
+            None => Arc::strong_count(slot) > 1,
+        });
+        if let Some(slot) = cache.get(key) {
+            return slot.clone();
+        }
+        let slot = Arc::new(OnceCell::new());
+        if cache.len() < 32 {
+            cache.insert(key.clone(), slot.clone());
+        }
+        slot
+    }
+
+    pub async fn accept(
+        &self,
+        mut socket: TcpStream,
+        log_connections: bool,
+    ) -> Result<Option<TlsStream<Replay>>> {
         let (prefix, hello) = read_hello(&mut socket).await?;
         let auth = hello
             .as_deref()
             .and_then(|hello| self.authenticate(hello).ok());
-        let Some(auth) = auth else {
+        let Some(AuthenticatedHello { auth, alpn }) = auth else {
             let mut target = self
                 .connect_target(socket.local_addr()?)
                 .await
@@ -556,7 +592,6 @@ impl Server {
             return Ok(None);
         };
         let client_hello = hello.expect("authenticated REALITY handshake has a parsed ClientHello");
-        let parsed_client_hello = Hello::parse(&client_hello)?;
         let cert_body = cert_body(&self.cert_public, None);
         let certified = certificate(&cert_body, &auth, &self.cert_public, &self.signing_key);
         let mut target = self
@@ -567,65 +602,49 @@ impl Server {
             .await
             .context("write REALITY fingerprint ClientHello timed out")??;
         let target_address = target.peer_addr()?;
+        let target_profile_key = (target_address, alpn);
+        let slot = self.profile_slot(&target_profile_key);
         let fingerprint = timeout(
             Duration::from_secs(10),
-            read_target_fingerprint(&mut target),
+            read_target_fingerprint(&mut target, slot.get().map(|p| &p.flight)),
         )
         .await
         .context("REALITY fingerprint target handshake timed out")??;
         drop(target);
-        let target_profile_key = (
-            target_address,
-            parsed_client_hello.server_name.to_vec(),
-            parsed_client_hello.alpn.clone(),
-        );
-        let cached_profile = {
-            let mut cache = self
-                .target_profile_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            cache.retain(|_, profile| profile.observed_at.elapsed() < Duration::from_secs(600));
-            cache.get(&target_profile_key).cloned()
-        };
-        let target_profile = match cached_profile {
-            Some(profile) => profile,
-            None => {
-                let profile = timeout(
-                    Duration::from_secs(10),
-                    probe_target_alpn(
-                        target_address,
-                        std::str::from_utf8(parsed_client_hello.server_name)?,
-                        &parsed_client_hello.alpn,
-                        &self.config.target_ca_certificates,
-                    ),
+        let target_profile = timeout(
+            Duration::from_secs(10),
+            slot.get_or_try_init(|| {
+                probe_target_alpn(
+                    target_address,
+                    &self.config.server_name,
+                    &target_profile_key.1,
+                    &self.config.target_ca_certificates,
+                    &fingerprint.flight,
                 )
-                .await
-                .context("REALITY target ALPN probe timed out")??;
-                let mut cache = self
-                    .target_profile_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if cache.len() < 32 {
-                    cache.insert(target_profile_key, profile.clone());
-                }
-                profile
-            }
-        };
-        let target_alpn = target_profile.alpn.clone();
+            }),
+        )
+        .await
+        .context("REALITY target ALPN probe timed out")??;
         let target_server_name_ack = target_profile.server_name_ack;
-        let (target_suite, target_group) = server_hello_parameters(&fingerprint.server_hello)?;
-        let server_hello_len = fingerprint.server_hello_record_length;
-        let target_record_lengths = fingerprint.record_lengths.clone();
-        let target_server_hello = fingerprint.server_hello.clone();
+        let TargetFlight {
+            suite: target_suite,
+            group: target_group,
+            server_hello_len,
+            record_lengths,
+        } = fingerprint.flight;
         let resolver = Arc::new(RealityCertResolver {
             initial: certified,
             auth,
-            client_hello,
+            client_hello: if self.mldsa_signing_key.is_some() {
+                client_hello
+            } else {
+                Vec::new()
+            },
             cert_public: self.cert_public.clone(),
             signing_key: self.signing_key.clone(),
             mldsa_signing_key: self.mldsa_signing_key.clone(),
             target_server_hello: fingerprint.server_hello,
-            target_record_lengths: fingerprint.record_lengths,
+            target_record_lengths: record_lengths,
             target_server_name_ack,
         });
         let mut provider = rustls::crypto::ring::default_provider();
@@ -645,32 +664,31 @@ impl Server {
         let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
-            .with_cert_resolver(resolver);
+            .with_cert_resolver(resolver.clone());
         config.send_tls13_tickets = 0;
-        config.alpn_protocols = target_alpn.clone().into_iter().collect();
-        let tls = TlsAcceptor::from(Arc::new(config))
-            .accept(Replay::new(
+        // This TLS config is per connection and never resumes a TLS session.
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        config.alpn_protocols = target_profile.alpn.iter().cloned().collect();
+        let mut tls = TlsAcceptor::from(Arc::new(config))
+            .accept(Replay {
                 socket,
                 prefix,
-                server_hello_len,
-                target_record_lengths.clone(),
-                target_server_hello.clone(),
-                target_server_name_ack,
-            ))
+                offset: 0,
+                written: log_connections.then(Vec::new),
+            })
             .await
             .context("REALITY TLS handshake")?;
-        eprintln!(
-            "reality_fingerprint sni_ack={} server_hello={} target_records={:?} server_records={:?} server_hello_match={}",
-            tls.get_ref().0.target_server_name_ack,
-            tls.get_ref().0.server_hello_len,
-            tls.get_ref().0.target_record_lengths,
-            tls_record_lengths(&tls.get_ref().0.written),
-            server_hello_matches(
-                &tls.get_ref().0.target_server_hello,
-                tls.get_ref().0.server_hello_len,
-                &tls.get_ref().0.written,
-            ),
-        );
+        // Do not capture application records or retain diagnostic buffers.
+        if let Some(written) = tls.get_mut().0.written.take() {
+            eprintln!(
+                "reality_fingerprint sni_ack={} server_hello={} target_records={:?} server_records={:?} server_hello_match={}",
+                target_server_name_ack,
+                server_hello_len,
+                resolver.target_record_lengths,
+                tls_record_lengths(&written),
+                server_hello_matches(&resolver.target_server_hello, server_hello_len, &written),
+            );
+        }
         Ok(Some(tls))
     }
 }
@@ -697,7 +715,7 @@ struct RealityCertResolver {
     client_hello: Vec<u8>,
     cert_public: Vec<u8>,
     signing_key: Arc<dyn rustls::sign::SigningKey>,
-    mldsa_signing_key: Option<MlDsaSigningKey<MlDsa65>>,
+    mldsa_signing_key: Option<Arc<MlDsaSigningKey<MlDsa65>>>,
     target_server_hello: Vec<u8>,
     target_record_lengths: Vec<usize>,
     target_server_name_ack: bool,
@@ -733,13 +751,11 @@ impl rustls::server::ResolvesServerCert for RealityCertResolver {
         server_hello: &[u8],
     ) -> Option<Arc<rustls::sign::CertifiedKey>> {
         let key = self.mldsa_signing_key.as_ref()?;
-        let mut message = Vec::with_capacity(
-            self.cert_public.len() + self.client_hello.len() + server_hello.len(),
-        );
-        message.extend_from_slice(&self.cert_public);
-        message.extend_from_slice(&self.client_hello);
-        message.extend_from_slice(server_hello);
-        let digest = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA512, &self.auth), &message);
+        let mut message = hmac::Context::with_key(&hmac::Key::new(hmac::HMAC_SHA512, &self.auth));
+        message.update(&self.cert_public);
+        message.update(&self.client_hello);
+        message.update(server_hello);
+        let digest = message.sign();
         let signature = key.sign(digest.as_ref()).encode();
         let cert_body = cert_body(&self.cert_public, Some(signature.as_slice()));
         Some(certificate(
@@ -888,8 +904,8 @@ async fn read_hello(socket: &mut TcpStream) -> Result<(Vec<u8>, Option<Vec<u8>>)
     }
 }
 
-#[derive(Clone)]
 struct TargetTlsProfile {
+    flight: TargetFlight,
     alpn: Option<Vec<u8>>,
     server_name_ack: bool,
     observed_at: Instant,
@@ -921,6 +937,7 @@ async fn probe_target_alpn(
     server_name: &str,
     protocols: &[Vec<u8>],
     custom_roots: &[String],
+    flight: &TargetFlight,
 ) -> Result<TargetTlsProfile> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let native = rustls_native_certs::load_native_certs();
@@ -938,6 +955,7 @@ async fn probe_target_alpn(
         .await
         .context("verify REALITY target certificate during ALPN probe")?;
     Ok(TargetTlsProfile {
+        flight: flight.clone(),
         alpn: tls.get_ref().1.alpn_protocol().map(<[u8]>::to_vec),
         server_name_ack: tls
             .get_ref()
@@ -950,7 +968,14 @@ async fn probe_target_alpn(
 
 struct TargetFingerprint {
     server_hello: Vec<u8>,
-    server_hello_record_length: usize,
+    flight: TargetFlight,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TargetFlight {
+    suite: u16,
+    group: u16,
+    server_hello_len: usize,
     record_lengths: Vec<usize>,
 }
 
@@ -969,7 +994,10 @@ async fn read_target_record(socket: &mut TcpStream) -> Result<Vec<u8>> {
     Ok(result)
 }
 
-async fn read_target_fingerprint(socket: &mut TcpStream) -> Result<TargetFingerprint> {
+async fn read_target_fingerprint(
+    socket: &mut TcpStream,
+    previous: Option<&TargetFlight>,
+) -> Result<TargetFingerprint> {
     let server_hello_record = read_target_record(socket).await?;
     ensure!(
         server_hello_record.len() >= 9
@@ -992,26 +1020,6 @@ async fn read_target_fingerprint(socket: &mut TcpStream) -> Result<TargetFingerp
         ccs[0] == 20 && ccs[1..3] == [3, 3] && ccs.len() == 6 && ccs[5] == 1,
         "REALITY target omitted or malformed the TLS compatibility CCS"
     );
-    let mut record_lengths = Vec::new();
-    let first = timeout(Duration::from_secs(5), read_target_record(socket))
-        .await
-        .context("REALITY target did not send encrypted TLS handshake records")??;
-    ensure!(
-        first[0] == 23 && first[1..3] == [3, 3],
-        "REALITY target sent an unexpected record after compatibility CCS"
-    );
-    record_lengths.push(first.len());
-    for _ in 1..5 {
-        let Ok(Ok(record)) = timeout(Duration::from_millis(100), read_target_record(socket)).await
-        else {
-            break;
-        };
-        ensure!(
-            record[0] == 23 && record[1..3] == [3, 3],
-            "REALITY target sent a non-handshake record before its TLS server flight ended"
-        );
-        record_lengths.push(record.len());
-    }
     let (suite, group) = server_hello_parameters(&server_hello)?;
     ensure!(
         matches!(suite, 0x1301..=0x1303),
@@ -1021,10 +1029,44 @@ async fn read_target_fingerprint(socket: &mut TcpStream) -> Result<TargetFingerp
         matches!(group, 29 | 4588),
         "REALITY target selected an unsupported TLS key exchange group"
     );
+    let mut flight = TargetFlight {
+        suite,
+        group,
+        server_hello_len: server_hello_record.len(),
+        record_lengths: Vec::with_capacity(5),
+    };
+    let first = timeout(Duration::from_secs(5), read_target_record(socket))
+        .await
+        .context("REALITY target did not send encrypted TLS handshake records")??;
+    ensure!(
+        first[0] == 23 && first[1..3] == [3, 3],
+        "REALITY target sent an unexpected record after compatibility CCS"
+    );
+    flight.record_lengths.push(first.len());
+    for _ in 1..5 {
+        // The verified profile is only an end-of-flight hint. Always read
+        // this connection's live records and consume any queued extra data.
+        if previous == Some(&flight) {
+            let mut byte = [0];
+            tokio::select! {
+                biased;
+                result = socket.peek(&mut byte) => if !matches!(result, Ok(1)) { break; },
+                _ = std::future::ready(()) => break,
+            }
+        }
+        let Ok(Ok(record)) = timeout(Duration::from_millis(100), read_target_record(socket)).await
+        else {
+            break;
+        };
+        ensure!(
+            record[0] == 23 && record[1..3] == [3, 3],
+            "REALITY target sent a non-handshake record before its TLS server flight ended"
+        );
+        flight.record_lengths.push(record.len());
+    }
     Ok(TargetFingerprint {
         server_hello,
-        server_hello_record_length: server_hello_record.len(),
-        record_lengths,
+        flight,
     })
 }
 
@@ -1174,32 +1216,7 @@ pub struct Replay {
     socket: TcpStream,
     prefix: Vec<u8>,
     offset: usize,
-    server_hello_len: usize,
-    target_record_lengths: Vec<usize>,
-    target_server_hello: Vec<u8>,
-    target_server_name_ack: bool,
-    written: Vec<u8>,
-}
-impl Replay {
-    fn new(
-        socket: TcpStream,
-        prefix: Vec<u8>,
-        server_hello_len: usize,
-        target_record_lengths: Vec<usize>,
-        target_server_hello: Vec<u8>,
-        target_server_name_ack: bool,
-    ) -> Self {
-        Self {
-            socket,
-            prefix,
-            offset: 0,
-            server_hello_len,
-            target_record_lengths,
-            target_server_hello,
-            target_server_name_ack,
-            written: Vec::new(),
-        }
-    }
+    written: Option<Vec<u8>>,
 }
 impl AsyncRead for Replay {
     fn poll_read(
@@ -1211,6 +1228,10 @@ impl AsyncRead for Replay {
             let n = buf.remaining().min(self.prefix.len() - self.offset);
             buf.put_slice(&self.prefix[self.offset..self.offset + n]);
             self.offset += n;
+            if self.offset == self.prefix.len() {
+                self.prefix = Vec::new();
+                self.offset = 0;
+            }
             Poll::Ready(Ok(()))
         } else {
             Pin::new(&mut self.socket).poll_read(cx, buf)
@@ -1225,9 +1246,9 @@ impl AsyncWrite for Replay {
     ) -> Poll<io::Result<usize>> {
         match Pin::new(&mut self.socket).poll_write(cx, buf) {
             Poll::Ready(Ok(n)) => {
-                if self.written.len() < 64 * 1024 {
-                    let take = n.min(64 * 1024 - self.written.len());
-                    self.written.extend_from_slice(&buf[..take]);
+                if let Some(written) = &mut self.written {
+                    let take = n.min(64 * 1024 - written.len());
+                    written.extend_from_slice(&buf[..take]);
                 }
                 Poll::Ready(Ok(n))
             }
@@ -1614,7 +1635,7 @@ mod tests {
             socket.write_all(&[22, 3, 3, 0, 3, 2, 0, 0]).await.unwrap();
         });
         let mut socket = TcpStream::connect(address).await.unwrap();
-        assert!(read_target_fingerprint(&mut socket).await.is_err());
+        assert!(read_target_fingerprint(&mut socket, None).await.is_err());
         sender.await.unwrap();
     }
 
@@ -1631,31 +1652,109 @@ mod tests {
         sender.await.unwrap();
     }
 
+    fn test_server_hello(random: u8, session: u8, key: u8) -> Vec<u8> {
+        let mut extensions = vec![0, 51, 0, 36, 0, 29, 0, 32];
+        extensions.extend([key; 32]);
+        extensions.extend([0, 43, 0, 2, 3, 4]);
+        let mut body = vec![3, 3];
+        body.extend([random; 32]);
+        body.push(32);
+        body.extend([session; 32]);
+        body.extend([0x13, 0x01, 0]);
+        body.extend((extensions.len() as u16).to_be_bytes());
+        body.extend(extensions);
+        let mut raw = vec![2];
+        raw.extend([
+            (body.len() >> 16) as u8,
+            (body.len() >> 8) as u8,
+            body.len() as u8,
+        ]);
+        raw.extend(body);
+        raw
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flight_hint_skips_only_the_trailing_wait_for_matching_live_records() {
+        use tokio::time::Instant;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let previous = TargetFlight {
+            suite: 0x1301,
+            group: 29,
+            server_hello_len: 127,
+            record_lengths: vec![28, 58],
+        };
+        for (hint, lengths, wait) in [
+            (None, &[28, 58][..], true),
+            (Some(&previous), &[28, 58][..], false),
+            (Some(&previous), &[29, 58][..], true),
+            (Some(&previous), &[28, 58, 35][..], true),
+        ] {
+            let mut reader = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut writer, _) = listener.accept().await.unwrap();
+            let hello = test_server_hello(0x11, 0x22, 0x33);
+            let mut wire = vec![22, 3, 3, 0, hello.len() as u8];
+            wire.extend_from_slice(&hello);
+            wire.extend_from_slice(&[20, 3, 3, 0, 1, 1]);
+            for &len in lengths {
+                wire.extend_from_slice(&[23, 3, 3, 0, (len - 5) as u8]);
+                wire.resize(wire.len() + len - 5, 0);
+            }
+            writer.write_all(&wire).await.unwrap();
+            reader.readable().await.unwrap();
+            let start = Instant::now();
+            let result = read_target_fingerprint(&mut reader, hint).await.unwrap();
+            assert_eq!(result.server_hello, hello);
+            assert_eq!(result.flight.record_lengths, lengths);
+            assert_eq!(start.elapsed() >= Duration::from_millis(100), wait);
+        }
+    }
+
+    #[tokio::test]
+    async fn profile_probes_are_shared_bounded_and_retryable() {
+        let config =
+            RealityConfig::generate("example.com".into(), "example.com:443".into()).unwrap();
+        let server = Server::new(config, 1, "0.0.0.0:443".parse().unwrap(), false).unwrap();
+        let key = |port| {
+            (
+                SocketAddr::from(([127, 0, 0, 1], port)),
+                vec![b"h2".to_vec()],
+            )
+        };
+        let slot = server.profile_slot(&key(1));
+        let same = server.profile_slot(&key(1));
+        assert!(Arc::ptr_eq(&slot, &same));
+        assert!(!Arc::ptr_eq(
+            &slot,
+            &server.profile_slot(&(key(1).0, vec![]))
+        ));
+        assert!(slot.get_or_try_init(|| async { Err(()) }).await.is_err());
+        assert!(same.get().is_none());
+        let busy: Vec<_> = (2..=40).map(|p| server.profile_slot(&key(p))).collect();
+        assert_eq!(server.target_profile_cache.lock().unwrap().len(), 32);
+        drop(busy);
+        slot.set(TargetTlsProfile {
+            alpn: None,
+            server_name_ack: false,
+            observed_at: Instant::now() - Duration::from_secs(601),
+            flight: TargetFlight {
+                suite: 0x1301,
+                group: 29,
+                server_hello_len: 127,
+                record_lengths: vec![28],
+            },
+        })
+        .ok()
+        .unwrap();
+        assert!(!Arc::ptr_eq(&slot, &server.profile_slot(&key(1))));
+        assert_eq!(server.target_profile_cache.lock().unwrap().len(), 1);
+    }
+
     #[test]
     fn target_server_hello_template_preserves_random_and_extensions() {
-        fn hello(random: u8, session: u8, key: u8) -> Vec<u8> {
-            let mut extensions = vec![0, 51, 0, 36, 0, 29, 0, 32];
-            extensions.extend([key; 32]);
-            extensions.extend([0, 43, 0, 2, 3, 4]);
-            let mut body = vec![3, 3];
-            body.extend([random; 32]);
-            body.push(32);
-            body.extend([session; 32]);
-            body.extend([0x13, 0x01, 0]);
-            body.extend((extensions.len() as u16).to_be_bytes());
-            body.extend(extensions);
-            let mut raw = vec![2];
-            raw.extend([
-                (body.len() >> 16) as u8,
-                (body.len() >> 8) as u8,
-                body.len() as u8,
-            ]);
-            raw.extend(body);
-            raw
-        }
-
-        let target = hello(0x11, 0x22, 0x33);
-        let generated = hello(0x44, 0x55, 0x66);
+        let target = test_server_hello(0x11, 0x22, 0x33);
+        let generated = test_server_hello(0x44, 0x55, 0x66);
         let patched = patch_server_hello(&target, &generated).unwrap();
         let patched_layout = server_hello_layout(&patched).unwrap();
         assert_eq!(&patched[6..38], &target[6..38]);

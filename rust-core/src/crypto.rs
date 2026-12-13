@@ -1,14 +1,11 @@
-use aes_gcm::{
-    Aes256Gcm,
-    aead::{AeadInPlace, KeyInit},
-};
 use anyhow::{Result, bail};
 use blake3::hazmat::HasherExt;
-use chacha20poly1305::ChaCha20Poly1305;
 use ctr::cipher::{KeyIvInit, StreamCipher};
+use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
 use zeroize::{Zeroize, Zeroizing};
 
-pub type HeaderMask = ctr::Ctr128BE<aes_gcm::aes::Aes256>;
+// Only random appearance carries a CTR key schedule in each direction.
+pub type HeaderMask = Box<ctr::Ctr128BE<aes_gcm::aes::Aes256>>;
 
 // Xray uses arbitrary binary BLAKE3 contexts, which the upstream Rust public
 // API cannot accept as &str. The reference implementation hashes that context
@@ -24,7 +21,11 @@ pub fn derive_key(context: &[u8], material: &[u8]) -> Zeroizing<[u8; 32]> {
 
 pub fn header_mask(key: &[u8], iv: &[u8; 16]) -> HeaderMask {
     let k = Zeroizing::new(blake3::derive_key("VLESS", key));
-    HeaderMask::new((&*k).into(), iv.into())
+    mask_from_key(&k, iv)
+}
+
+pub fn mask_from_key(key: &[u8; 32], iv: &[u8; 16]) -> HeaderMask {
+    Box::new(ctr::Ctr128BE::new(key.into(), iv.into()))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -33,13 +34,8 @@ pub enum Algorithm {
     ChaCha,
 }
 
-enum Cipher {
-    Aes(Box<Aes256Gcm>),
-    ChaCha(Box<ChaCha20Poly1305>),
-}
-
 pub struct Aead {
-    cipher: Cipher,
+    cipher: Box<LessSafeKey>,
     pub nonce: [u8; 12],
     pub algorithm: Algorithm,
 }
@@ -47,12 +43,13 @@ pub struct Aead {
 impl Aead {
     pub fn new(context: &[u8], material: &[u8], algorithm: Algorithm) -> Self {
         let key = derive_key(context, material);
-        let cipher = match algorithm {
-            Algorithm::Aes => Cipher::Aes(Box::new(Aes256Gcm::new((&*key).into()))),
-            Algorithm::ChaCha => Cipher::ChaCha(Box::new(ChaCha20Poly1305::new((&*key).into()))),
+        let suite = match algorithm {
+            Algorithm::Aes => &aead::AES_256_GCM,
+            Algorithm::ChaCha => &aead::CHACHA20_POLY1305,
         };
+        let key = UnboundKey::new(suite, &key[..]).expect("32-byte AEAD key");
         Self {
-            cipher,
+            cipher: Box::new(LessSafeKey::new(key)),
             nonce: [0; 12],
             algorithm,
         }
@@ -68,46 +65,41 @@ impl Aead {
         self.nonce
     }
 
+    // The wire protocol counts from one, with an explicit nonce for the
+    // server's key exchange. Record callers rekey immediately after wrap.
+    fn nonce(&mut self, explicit: Option<[u8; 12]>) -> Nonce {
+        Nonce::assume_unique_for_key(explicit.unwrap_or_else(|| self.next_nonce()))
+    }
+
     pub fn seal(
         &mut self,
         data: &mut Vec<u8>,
+        start: usize,
         aad: &[u8],
         explicit: Option<[u8; 12]>,
     ) -> Result<()> {
-        let nonce = explicit.unwrap_or_else(|| self.next_nonce());
-        let r = match &self.cipher {
-            Cipher::Aes(c) => c.encrypt_in_place((&nonce).into(), aad, data),
-            Cipher::ChaCha(c) => c.encrypt_in_place((&nonce).into(), aad, data),
-        };
-        r.map_err(|_| anyhow::anyhow!("AEAD encryption failed"))
+        let nonce = self.nonce(explicit);
+        let tag = self
+            .cipher
+            .seal_in_place_separate_tag(nonce, Aad::from(aad), &mut data[start..])
+            .map_err(|_| anyhow::anyhow!("AEAD encryption failed"))?;
+        data.extend_from_slice(tag.as_ref());
+        Ok(())
     }
 
     pub fn open(
         &mut self,
-        data: &mut Vec<u8>,
+        data: &mut [u8],
         aad: &[u8],
         explicit: Option<[u8; 12]>,
-    ) -> Result<()> {
-        let nonce = explicit.unwrap_or_else(|| self.next_nonce());
-        let r = match &self.cipher {
-            Cipher::Aes(c) => c.decrypt_in_place((&nonce).into(), aad, data),
-            Cipher::ChaCha(c) => c.decrypt_in_place((&nonce).into(), aad, data),
-        };
-        if r.is_err() {
+    ) -> Result<usize> {
+        let nonce = self.nonce(explicit);
+        if let Ok(plain) = self.cipher.open_in_place(nonce, Aad::from(aad), data) {
+            Ok(plain.len())
+        } else {
             data.zeroize();
             bail!("AEAD authentication failed");
         }
-        Ok(())
-    }
-
-    pub fn seal_record(&mut self, data: &mut [u8], aad: &[u8]) -> Result<[u8; 16]> {
-        let nonce = self.next_nonce();
-        let tag = match &self.cipher {
-            Cipher::Aes(c) => c.encrypt_in_place_detached((&nonce).into(), aad, data),
-            Cipher::ChaCha(c) => c.encrypt_in_place_detached((&nonce).into(), aad, data),
-        }
-        .map_err(|_| anyhow::anyhow!("record encryption failed"))?;
-        Ok(tag.into())
     }
 }
 
@@ -120,6 +112,7 @@ pub fn mask_header(mask: &mut Option<HeaderMask>, header: &mut [u8; 5]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aes_gcm::aead::{AeadInPlace, KeyInit};
     use proptest::prelude::*;
 
     proptest! {
@@ -159,13 +152,25 @@ mod tests {
             };
             let mut encrypted = payload.clone();
             Aead::new(b"AEAD property", &key, algorithm)
-                .seal(&mut encrypted, &aad, Some(nonce))
+                .seal(&mut encrypted, 0, &aad, Some(nonce))
                 .unwrap();
+            // Compare ciphertext and tag to the 0.3.10 provider, including
+            // nonempty AAD and arbitrary explicit nonces.
+            let derived = derive_key(b"AEAD property", &key);
+            let mut reference = payload.clone();
+            if chacha {
+                chacha20poly1305::ChaCha20Poly1305::new((&*derived).into())
+                    .encrypt_in_place((&nonce).into(), &aad, &mut reference).unwrap();
+            } else {
+                aes_gcm::Aes256Gcm::new((&*derived).into())
+                    .encrypt_in_place((&nonce).into(), &aad, &mut reference).unwrap();
+            }
+            prop_assert_eq!(&encrypted, &reference);
             let mut valid = encrypted.clone();
-            Aead::new(b"AEAD property", &key, algorithm)
+            let len = Aead::new(b"AEAD property", &key, algorithm)
                 .open(&mut valid, &aad, Some(nonce))
                 .unwrap();
-            prop_assert_eq!(valid, payload);
+            prop_assert_eq!(&valid[..len], &payload);
             let mut changed_aad = aad.clone();
             if changed_aad.is_empty() {
                 changed_aad.push(0);

@@ -1,6 +1,6 @@
 # 独立 VLESS Encryption Rust 核心
 
-版本 **0.3.10**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
+版本 **0.3.11**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
 
 本项目尚未经过独立安全审计。普通 Encryption 基线和后续实验功能的验证范围分别记录于 [VALIDATION.md](VALIDATION.md)。Debian 13 上的 v0.3.1 systemd 三节点及 NVIDIA target smoke 已完成；临时节点已删除并恢复原 0.2.0 安装。长时间运行、移动网络、其他公网目标和完整 fingerprint parity 尚未验证；off-host 入站测试未做。
 
@@ -77,7 +77,9 @@ VLESS Encryption 保留 Xray 兼容的 ML-KEM-768 + X25519 混合临时密钥交
 
 REALITY authenticated path currently depends on the configured target: it connects there to capture handshake characteristics; unauthenticated connections still relay their original bytes to that target. The separate ALPN/SNI metadata probe validates the target's certificate chain and hostname using platform trust roots; up to 32 profiles are cached for ten minutes, keyed by the selected target address, SNI and ALPN offer. For a private or test target, `target_ca_certificates` may add up to 16 explicitly trusted DER certificates encoded as unpadded base64url. No application data is sent in the probe. Certificate verification on the independent metadata connection does not prove the target handles the capture and probe ClientHello identically. Unavailable or unsupported TLS targets cause the authenticated handshake to fail. The target resolver rejects any resolved address that would loop back to this listener.
 
-本轮候选将 `limits.allow_private_destinations` 同时应用到 REALITY 未认证 fallback、目标握手采样和元数据探测，默认拒绝内网及特殊用途 target。显式设为 `true` 才允许此类目标；此选择也允许未经认证的连接经 fallback 到达配置的内网 target，不能仅按已认证代理流量评估。元数据探测连接使用采样时选中的同一目标地址；本服务监听地址的循环转发检查不受该开关影响。
+0.3.11 仍逐连接读取目标站的实际握手记录。首次访问会按原有的 100 毫秒间隔等待后续记录，并独立验证目标证书。同一目标地址、SNI 和 ALPN 的并发请求共享一次证书探测。缓存命中且本次套件、密钥交换组、ServerHello 记录长度及后续记录长度序列均匹配时，若套接字没有排队的数据，就省去最后一次等待。记录内容、密钥和随机数不会从缓存重放。目标站在匹配序列之后延迟发送的额外记录可能不被计入，完整 TLS 指纹等价仍未验证。
+
+`limits.allow_private_destinations` 同时应用到 REALITY 未认证 fallback、目标握手采样和元数据探测，默认拒绝内网及特殊用途 target。显式设为 `true` 才允许此类目标；此选择也允许未经认证的连接经 fallback 到达配置的内网 target，不能仅按已认证代理流量评估。元数据探测连接使用采样时选中的同一目标地址；本服务监听地址的循环转发检查不受该开关影响。
 
 本机 Windows OpenSSL TLS echo target 实际协商 `X25519`；Debian 的 `www.nvidia.com` target 实际协商 `X25519MLKEM768`。两类 REALITY + Vision 均通过 Xray v26.11.9 客户端；NVIDIA 用例也观察到 SNI acknowledgement 和匹配的 ServerHello / 初始记录长度。其他目标、完整 TLS 流量形态和完整指纹等价仍未验证。
 
@@ -105,7 +107,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 
 可用 `--port`、`--host` 和 `--mode` 设置本次菜单会话中新节点的默认值，`--auth` 仅接受 `mlkem768`。脚本下载并校验 GitHub Actions 发布的同版本预编译二进制与部署包，安装核心、`venc`、IPv4 设置脚本和模板后进入菜单。服务器不需要 Rust/Cargo，也不编译源码。`--no-menu` 仅安装 / 更新。只有用户选择菜单 1 后，才生成独立 UUID、密钥、配置和客户端链接，不填写端口则随机选择 `10000–60000` 内未占用且未分配的 TCP 端口。
 
-菜单类型 1 是普通 Encryption，类型 2 为 REALITY + Vision，两类均使用 ML-KEM-768 + X25519 混合密钥交换和 ML-KEM-768 Encryption 认证。ML-DSA-65 可在类型 2 创建时额外选择开启（默认关闭）。SNI / 目标默认 `www.nvidia.com` / `www.nvidia.com:443`，可以分别自定义。公网地址自动检测，UUID 和密钥自动生成。可直接运行 `sudo venc` 管理节点。主菜单的 1 创建、2 删除指定节点、3 显示指定或全部节点、4 停止指定节点、5 卸载全部、6 启动指定节点、7 重启所有运行中的节点核心、8 查看指定节点日志、9 查看指定节点状态、10 更新脚本并迁移旧节点、11 设置 IPv4 优先（保留 IPv6）、0 退出。选项 7 会先列出正在运行的节点并要求确认。选项 10 确认后会执行最新版安装器。安装器在更新前检查全部配置，旧 X25519 认证须先通过原核心显式 `configure --rekey` 转换并更新客户端链接，再执行升级。
+菜单类型 1 是普通 Encryption，类型 2 为 REALITY + Vision，两类均使用 ML-KEM-768 + X25519 混合密钥交换和 ML-KEM-768 Encryption 认证。ML-DSA-65 可在类型 2 创建时额外选择开启（默认关闭）。SNI / 目标默认 `www.nvidia.com` / `www.nvidia.com:443`，可以分别自定义。公网地址自动检测，UUID 和密钥自动生成。可直接运行 `sudo venc` 管理节点。主菜单分为 **N 节点管理**（1 创建、3 查看信息、2 删除）、**S 服务与日志**（9 状态、8 日志、6 启动、4 停止、7 重启运行中的节点）、**M 系统维护**（10 更新迁移、11 IPv4 优先、5 卸载全部）。字母不区分大小写，主菜单保留原数字快捷键。子菜单按 0 返回，主菜单按 0 退出。选项 7 会先列出正在运行的节点并要求确认。选项 10 确认后会执行最新版安装器。安装器在更新前检查全部配置，旧 X25519 认证须先通过原核心显式 `configure --rekey` 转换并更新客户端链接，再执行升级。
 
 菜单及其他交互提示在 20 秒内没有完成输入时会自动退出，释放管理锁。可用 `VENC_INPUT_TIMEOUT_SECONDS` 调整等待秒数；只接受正整数，其他值回退到 20 秒。
 
@@ -136,7 +138,7 @@ systemctl restart vless-rust@node-<ID>
 
 旧版单节点和所有模板实例统一写入 `vless-rust` 日志命名空间。安装器为此命名空间启用持久存储，并配置 journald 的 `MaxRetentionSec=25h` 与 `MaxFileSec=1h`。项目 timer 每小时轮转并清理超过 25 小时的归档日志，重启后会补跑错过的日历任务。清理服务依赖命名空间 journald，并只对该命名空间的日志目录开放写权限。多留一个小时用于 journal 文件边界，日志至少滚动保留一天，通常约 25–26 小时，不会在某个整点清空当天日志。策略只应用于 vless-rust 节点，不改变主机其他服务的日志设置；空间不足或高日志量触发 journald 空间上限时，实际时长仍可能缩短。
 
-不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.10` release 下载二进制、部署包和 SHA-256 文件。
+不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.11` release 下载二进制、部署包和 SHA-256 文件。
 
 ## 从现有普通节点迁移
 
@@ -171,7 +173,7 @@ sudo systemctl enable --now vless-rust
 | `max_mux_streams` | 32 | 每条 Mux 连接的子流上限 |
 | `max_sessions` | 1024 | 保存的 0-RTT 会话上限 |
 | `max_resumes_per_session` | 1024 | 每个会话保存的防重放记录上限 |
-| `allow_private_destinations` | false | 是否允许代理及 REALITY fallback / 采样 / 探测连接内网、回环与特殊用途目标（REALITY 部分为本轮候选变更） |
+| `allow_private_destinations` | false | 是否允许代理及 REALITY fallback / 采样 / 探测连接内网、回环与特殊用途目标 |
 
 TCP keepalive 不会重置应用空闲计时，也不能维持已经断开的 TCP 会话。需要超过 15 分钟无数据仍保持的应用可增大 `idle_timeout_secs`；增大会让空闲连接占用资源更久。UDP 没有 TCP keepalive。
 
@@ -179,7 +181,7 @@ TCP keepalive 不会重置应用空闲计时，也不能维持已经断开的 TC
 
 默认阻止内网 / 特殊用途目标 IP 和内网域名，范围参照固定 Xray 版本；如果确实需要访问内网，可显式设置 `limits.allow_private_destinations: true`。阻止时立即记录错误并关闭，不使用 Xray 的随机黑洞等待。此策略限制服务器的出站目标，不限制客户端来源地址：局域网客户端仍可使用服务器内网地址连接本服务，由监听地址、防火墙和客户端认证决定能否访问。对 REALITY 开启该开关还会放行未经认证的 fallback 到配置的内网 target。
 
-每 30 秒输出 `stats active/accepted/errors/resumed/retry`：`retry` 统计服务端拒绝未知 / 过期 0-RTT 票据并通知客户端弃用票据的次数，不计为服务错误；它统计的是服务端发出的回退信号，不保证原请求自动重放。官方 Xray v26.11.9 收到此信号后会清除旧票据，但当前请求可能中断，后续新连接再使用完整握手。连接失败日志带连接持续时间，并按 Xray 的组件路径组织错误链，例如 `connection ends > proxy/freedom: failed to open connection to tcp:example.com:443 > failed to get IP address for domain example.com > ...`，末尾保留 DNS、TCP 或操作系统原始错误。请求解析错误标明 VLESS 字段，Mux 错误标明 `common/mux`，转发读写区分 request / response 阶段。解析、DNS 或建连失败会按错误阶段记录目标，`log_connections: true` 还会将目标写入连接字段，并记录握手使用的 `1rtt` / `0rtt` 和密码算法。错误包含握手超时、无效 VLESS 用户、AEAD 认证失败、目标策略拒绝、DNS / 出站超时、应用空闲超时和半关闭超时等阶段。连接重置及 Broken pipe 会保留操作系统原文，并标明客户端或目标读写方向。日志不输出私钥。
+每 30 秒输出 `stats active/accepted/errors/resumed/retry`：`retry` 统计服务端拒绝未知 / 过期 0-RTT 票据并通知客户端弃用票据的次数，不计为服务错误；它统计的是服务端发出的回退信号，不保证原请求自动重放。官方 Xray v26.11.9 收到此信号后会清除旧票据，但当前请求可能中断，后续新连接再使用完整握手。连接失败日志带连接持续时间，并按 Xray 的组件路径组织错误链，例如 `connection ends > proxy/freedom: failed to open connection to tcp:example.com:443 > failed to get IP address for domain example.com > ...`，末尾保留 DNS、TCP 或操作系统原始错误。请求解析错误标明 VLESS 字段，Mux 错误标明 `common/mux`，转发读写区分 request / response 阶段。解析、DNS 或建连失败会按错误阶段记录目标，`log_connections: true` 还会将目标写入连接字段，并记录握手使用的 `1rtt` / `0rtt` 和密码算法。0.3.11 新增的 `request_ready_us` 记录从接收 TCP 连接到请求头校验完成的微秒数，包含握手排队及客户端等待，不含出站拨号。REALITY 初始握手诊断也只在 `log_connections: true` 时采集，握手后即释放。错误包含握手超时、无效 VLESS 用户、AEAD 认证失败、目标策略拒绝、DNS / 出站超时、应用空闲超时和半关闭超时等阶段。连接重置及 Broken pipe 会保留操作系统原文，并标明客户端或目标读写方向。日志不输出私钥。
 
 会话缓存满时，新握手广告为 1-RTT，已有未过期会话继续有效。单个会话超过防重放记录上限时，会要求客户端重新握手；若连接建立非常频繁，可提高该上限或将客户端链接中的 `0rtt` 改成 `1rtt`。
 
