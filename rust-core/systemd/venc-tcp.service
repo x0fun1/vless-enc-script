@@ -1,0 +1,16 @@
+# Managed by the vless-rust installer.
+[Unit]
+Description=Verify and apply venc TCP settings once at boot
+After=systemd-sysctl.service network-online.target
+Wants=network-online.target
+ConditionPathExists=/var/lib/venc-tcp/settings.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/bin/venc-tcp boot
+NoNewPrivileges=true
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

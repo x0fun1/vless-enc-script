@@ -2,9 +2,9 @@
 
 独立 Rust 实现的 VLESS Encryption 核心，协议参照 Xray-core `v26.11.9`。支持 TCP、UDP、Mux、XUDP；另提供**实验性的 XTLS Vision（直连 TCP）**和 **REALITY + VLESS Encryption**，REALITY 可选 ML-DSA-65 证书证明。不启动或嵌入 Go Xray。客户端必须支持 VLESS Encryption 的 `encryption` 参数。
 
-当前版本为 **0.3.11**。普通 TCP 和 Mux TCP 的首次出站拨号失败后，服务端等待 50 毫秒再重试。所有节点共享独立的 systemd 日志命名空间，安装器设置约 24 小时滚动保留。
+当前版本为 **0.3.12**。普通 TCP 和 Mux TCP 的首次出站拨号失败后，服务端等待 50 毫秒再重试。所有节点共享独立的 systemd 日志命名空间，安装器设置约 24 小时滚动保留。
 
-0.3.11 降低了 TCP、UDP 和 Mux 的内存开销，缩短了 REALITY 重复连接的等待时间。管理菜单按用途分组，保留原数字快捷键。性能对照、客户端互通范围及限制见[服务端优化验证](docs/SERVER_PERFORMANCE.md)。
+0.3.11 降低了 TCP、UDP 和 Mux 的内存开销，缩短了 REALITY 重复连接的等待时间。0.3.12 改为全数字菜单，增加可选的整机 TCP 调优和出口整形。性能对照、客户端互通范围及限制见[服务端优化验证](docs/SERVER_PERFORMANCE.md)。
 
 > 菜单提供两类节点，均使用 ML-KEM-768 + X25519 混合密钥交换，Encryption 认证固定为 ML-KEM-768。类型 1 为普通 Encryption，类型 2 为 REALITY + Vision，后者可选择额外 ML-DSA-65 证明（默认关闭）。历史版本已在 Windows localhost 对 Xray-core v26.11.9 完成 30 个官方客户端变体互通，并在 Debian 13 上通过 30 组组合互通及三种 systemd 节点访问 `www.nvidia.com`。ML-DSA-65 另覆盖正确 / 错误验证密钥。Vision 日志只观测到 downlink Direct 转换，uplink Direct 与完整 TLS 指纹等价并未证明。REALITY 仅在已测 TLS 目标形态下复刻 ServerHello / 初始记录特征，不是完整指纹等价、抗探测保证或安全审计。ML-DSA-65 大证书可能导致部分目标的记录长度无法匹配。其他公网目标、长时运行和独立安全审计仍待验证。
 
@@ -21,21 +21,36 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 脚本下载对应架构的预编译核心和同版本部署包，校验 SHA-256，安装核心、服务模板、`venc` 和 IPv4 设置脚本，随后进入菜单。**安装本身不生成节点、UUID、密钥或客户端链接，也不会覆盖已有节点。** 服务器不需要 Rust/Cargo，不进行编译。
 
 ```text
-VLESS+ENC 多节点管理 v0.3.11
-N. 节点管理    创建、查看链接、删除
-S. 服务与日志  状态、日志、启停、重启
-M. 系统维护    更新迁移、IPv4 优先、卸载
+VLESS+ENC 多节点管理 v0.3.12
+1. 节点管理
+2. 服务与日志
+3. 系统维护
 0. 退出
-快捷键：1 创建，3 查看，原编号 1–11 均可直接使用。
 ```
 
-菜单接受大小写字母。进入分类后按原编号操作，`0` 返回主菜单。主菜单也可直接输入下表中的数字。
+先输入分类编号，再输入操作编号，每次按回车提交。子菜单按 `0` 返回，主菜单按 `0` 退出。确认提示中，按 `1` 执行，按 `0` 或直接回车取消。主菜单仍可用 `10` 直接检查更新。
 
-| 分类 | 可用编号 |
+| 主菜单 | 子菜单 |
 | --- | --- |
-| N 节点管理 | 1 创建，3 显示节点信息和链接，2 删除指定节点 |
-| S 服务与日志 | 9 状态，8 日志，6 启动，4 停止，7 重启全部运行中的节点 |
-| M 系统维护 | 10 更新并迁移旧节点，11 设置 IPv4 优先，5 卸载核心和全部节点 |
+| 1 节点管理 | 1 创建，2 查看信息和链接，3 删除指定节点 |
+| 2 服务与日志 | 1 状态，2 日志，3 启动，4 停止，5 重启全部运行中的节点 |
+| 3 系统维护 | 1 更新并迁移旧节点，2 设置 IPv4 优先，3 TCP 测速与调优，4 卸载核心和全部节点 |
+
+旧版 0.3.11 运行 `sudo venc` 后输入 `10`，按旧提示输入 `y` 更新。更新会重启运行中的服务，建议避开视频播放时段。0.3.12 继续使用原有节点和链接，默认不测速、不改 TCP 参数。自动输入菜单编号的脚本需按上表调整。
+
+### TCP 测速与调优
+
+在 Debian / Ubuntu 上运行 `sudo venc`，进入 **3 → 3**。按 `1` 调用已经安装并完成授权的 Speedtest CLI，或按 `2` 手填下载和上传 Mbps。按 `3` 查看状态与冲突，`4` 重新应用，`5` 恢复。重新测速前先恢复，避免反复扣除 15%。调优工具依赖 Python 3.8+、procps，整形还需 iproute2 和内核 CAKE 支持。菜单和核心其他功能不依赖 Python。
+
+- 测速会占用带宽和流量。优先调用 `speedtest`，也支持 `speedtest-cli`。脚本只提取上下行速率，忽略测速延迟，不保存完整测速响应。工具不会代用户接受第三方条款。测速结果只反映当时到测速站的路径。
+- 预览后按 `1` 仅应用 TCP 参数，按 `2` 额外启用 CAKE，按 `0` 放弃。按 `1` 最终确认后才会写入。仅调窗口不会限速。CAKE 按实测上传的 85% 限制默认网卡全部出口，包括 SSH。入站不设限。多出口或已有自定义队列时，优先只调窗口。切换队列可能短时丢包，单核机器需留意 CPU 开销。
+- 收发分别用下载和上传的 85%，固定 RTT 100 ms。1000 Mbps 对应 850 Mbps，带宽时延积（BDP）为 10,625,000 字节。自动缓冲上限按两倍 BDP 向上取整至 4 KiB，新增上限取可见内存的 1/32 和 64 MiB 中的较小值。保留已有更高值、最小值和初始值。512 MiB 可见内存时为每方向最高 16 MiB，CAKE 队列内存预算 4 MiB。这些是按需使用的上限，多连接总内存仍可能更高。
+- 写入 `/etc/sysctl.d/99-zz-venc.conf`，调整 `tcp_rmem`、`tcp_wmem`、`rmem_max`、`wmem_max`，开启窗口缩放、接收自动调节及 SACK。保持现有拥塞控制算法。只应用这七项并回读，窗口缩放对新建连接生效。首次应用失败尝试回滚。原值与目标存放在 `/var/lib/venc-tcp/settings.json`。
+- `venc-tcp.service` 在系统启动后运行一次，复核参数并恢复托管队列。文件名不能阻止其他工具稍后改值。状态检查列出常用 sysctl 配置目录和 `/etc/sysctl.conf` 里的同项设置，不会删除第三方配置。恢复时保留已经被其他程序改变的内核值。队列或托管文件遭外部修改时可能需要先处理冲突。
+
+参考 [Linux TCP 参数](https://docs.kernel.org/networking/ip-sysctl.html)、[sysctl.d 加载顺序](https://man7.org/linux/man-pages/man5/sysctl.d.5.html) 和 [CAKE 队列](https://man7.org/linux/man-pages/man8/tc-cake.8.html)。
+
+### 创建节点
 
 选择创建后再选择节点类型。
 
@@ -44,7 +59,7 @@ M. 系统维护    更新迁移、IPv4 优先、卸载
 
 两种节点均使用 ML-KEM-768 + X25519 混合密钥交换，Encryption 认证固定为 ML-KEM-768。
 
-菜单 **11** 会在使用 glibc 的 Linux 系统中设置 IPv4 优先级，同时保留 IPv6。脚本备份并保留原有 `gai.conf` precedence 规则，也支持通过 `sudo /usr/local/bin/prefer-ipv4 restore` 恢复。
+菜单 **3 → 2** 会在使用 glibc 的 Linux 系统中设置 IPv4 优先级，同时保留 IPv6。脚本备份并保留原有 `gai.conf` precedence 规则，也支持通过 `sudo /usr/local/bin/prefer-ipv4 restore` 恢复。
 
 类型 2 可选择添加 ML-DSA-65 额外证书证明（默认关闭，启用时随机生成 seed，链接中的 `pqv` 公钥由 seed 派生）。TLS 的 REALITY 密钥、short ID、SpiderX 路径均由核心随机生成。公开 `pbk` 是随机生成私钥对应的 X25519 公钥。
 
@@ -75,9 +90,9 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 - `public-host`：该节点的公网地址，`0600`。
 - `link.txt`：该节点的客户端分享链接，`0600`。
 
-菜单 **3** 可查看指定节点，回车查看全部；链接从当前配置重新生成，不依赖历史终端输出。菜单 **2 / 4 / 6 / 8 / 9** 操作所选节点；**7** 会重启所有当前运行中的节点核心，确认后才执行，已停止的节点保持停止状态。**5** 才卸载全部节点，并恢复由本脚本设置的 IPv4 策略。
+菜单 **1 → 2** 可查看指定节点，回车查看全部；链接从当前配置重新生成，不依赖历史终端输出。菜单 **2 → 5** 会重启所有当前运行中的节点核心，确认后才执行，已停止的节点保持停止状态。**3 → 4** 确认后卸载全部节点，并恢复本脚本托管的 TCP 和 IPv4 设置。
 
-菜单标题显示当前运行的脚本版本。选择 **10** 时，脚本从项目主分支下载安装入口，在确认前显示当前脚本版本、GitHub 可安装版本和对比结果。输入 `y` 后更新核心和管理菜单，并检查是否需要迁移旧版单节点。
+菜单标题显示当前运行的脚本版本。选择 **3 → 1** 时，脚本从项目主分支下载安装入口，在确认前显示当前脚本版本、GitHub 可安装版本和对比结果。输入 `1` 后更新核心和管理菜单，并检查是否需要迁移旧版单节点。
 
 已有独立 X25519 认证节点需要先转换为 ML-KEM-768。安装器会在替换核心和重启节点前检查全部配置，发现旧认证时会给出配置路径和转换命令。可用已安装的旧核心执行以下操作，`--rekey` 会生成新的 Encryption 密钥并输出新链接，UUID、端口和 REALITY 设置继续沿用原配置。
 
@@ -90,7 +105,7 @@ sudo systemctl restart 'vless-rust@node-<ID>'
 
 将输出的新链接重新导入客户端，再执行升级。旧版单节点的配置路径为 `/usr/local/etc/vless-rust/config.json`，服务名为 `vless-rust`。新核心也支持显式 `configure --rekey` 转换旧配置。
 
-旧版 `/usr/local/etc/vless-rust/config.json` 节点会显示为 `legacy`，在迁移前继续使用原 `vless-rust.service`、原地址和原凭据；不会被创建新节点覆盖。选择 **10** 更新后，脚本会将旧配置迁入独立节点目录，保留 UUID、端口、Encryption/Reality 凭据及原启停状态，并切换到模板服务。迁移校验或启动失败时会尝试恢复旧服务和配置；若旧节点缺少公网地址，会提示输入以重建分享链接。
+旧版 `/usr/local/etc/vless-rust/config.json` 节点会显示为 `legacy`，在迁移前继续使用原 `vless-rust.service`、原地址和原凭据；不会被创建新节点覆盖。选择 **3 → 1** 更新后，脚本会将旧配置迁入独立节点目录，保留 UUID、端口、Encryption/Reality 凭据及原启停状态，并切换到模板服务。迁移校验或启动失败时会尝试恢复旧服务和配置；若旧节点缺少公网地址，会提示输入以重建分享链接。
 
 新节点使用模板服务：
 
@@ -131,4 +146,4 @@ python3 tools/interop.py --rust target/release/vless-rust --reality --vision --m
 python3 tools/regression.py
 ```
 
-互通测试使用固定的 Xray-core v26.11.9。Windows localhost 和 Debian 13 / `www.nvidia.com` 的结果不代表其他公网目标兼容或完整 fingerprint parity。2026-11-24 的 Debian 13 / systemd 实机记录对应 v0.3.1，尚未在 v0.3.11 上复测实机升级。核心尚未经过独立安全审计；实际验证记录见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)，审计缺口和报告流程见 [SECURITY.md](SECURITY.md)。仓库地图、Windows 前置条件和不可覆盖的版本发布流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+互通测试使用固定的 Xray-core v26.11.9。Windows localhost 和 Debian 13 / `www.nvidia.com` 的结果不代表其他公网目标兼容或完整 fingerprint parity。2026-11-24 的 Debian 13 / systemd 实机记录对应 v0.3.1，尚未在 v0.3.12 上复测实机升级。核心尚未经过独立安全审计；实际验证记录见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)，审计缺口和报告流程见 [SECURITY.md](SECURITY.md)。仓库地图、Windows 前置条件和不可覆盖的版本发布流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。

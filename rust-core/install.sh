@@ -7,6 +7,8 @@ CONFIG='' BINARY='' SNAPSHOT='' COMMITTED=false
 RETENTION_TOUCHED=false TIMER_WAS_ENABLED=false TIMER_WAS_ACTIVE=false
 CORE=/usr/local/bin/vless-rust
 IPV4_HELPER=/usr/local/bin/prefer-ipv4
+TCP_HELPER=/usr/local/bin/venc-tcp
+TCP_UNIT=/etc/systemd/system/venc-tcp.service
 CONF=/usr/local/etc/vless-rust/config.json
 MANAGER=/usr/local/bin/venc
 UNIT=/etc/systemd/system/vless-rust.service
@@ -36,12 +38,15 @@ systemd_version=$(systemctl --version | sed -n '1s/^systemd \([0-9][0-9]*\).*/\1
 for path in /usr/local/bin /usr/local/etc /usr/local/etc/vless-rust /usr/local/etc/vless-rust/nodes /etc/systemd /etc/systemd/system; do
     [[ ! -L "$path" && ( ! -e "$path" || -d "$path" ) ]] || { printf 'Invalid install directory: %s\n' "$path" >&2; exit 1; }
 done
-for path in "$CORE" "$IPV4_HELPER" "$CONF" "$UNIT" "$TEMPLATE" "$MANAGER" "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER"; do
+for path in "$CORE" "$IPV4_HELPER" "$TCP_HELPER" "$TCP_UNIT" "$CONF" "$UNIT" "$TEMPLATE" "$MANAGER" "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER"; do
     [[ ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] || { printf 'Invalid install target: %s\n' "$path" >&2; exit 1; }
 done
-for path in "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER"; do
+if [[ -f "$TCP_HELPER" ]] && ! grep -Fqx '# Managed by the vless-rust installer.' "$TCP_HELPER"; then
+    printf 'Refusing to replace unmanaged file: %s\n' "$TCP_HELPER" >&2; exit 1
+fi
+for path in "$TCP_UNIT" "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER"; do
     if [[ -f "$path" ]] && ! grep -Fq '# Managed by the vless-rust installer.' "$path"; then
-        printf 'Refusing to replace an unmanaged retention file: %s\n' "$path" >&2
+        printf 'Refusing to replace an unmanaged file: %s\n' "$path" >&2
         exit 1
     fi
 done
@@ -50,7 +55,7 @@ if [[ -z "$BINARY" ]]; then
     cargo build --manifest-path "$ROOT/Cargo.toml" --locked --release
     BINARY="$ROOT/target/release/vless-rust"
 fi
-[[ -x "$BINARY" ]] && core_version=$("$BINARY" version) && [[ "$core_version" == 'vless-rust 0.3.11 reference Xray-core v26.11.9' ]] || { printf 'Expected vless-rust 0.3.11, reference Xray-core v26.11.9.\n' >&2; exit 1; }
+[[ -x "$BINARY" ]] && core_version=$("$BINARY" version) && [[ "$core_version" == 'vless-rust 0.3.12 reference Xray-core v26.11.9' ]] || { printf 'Expected vless-rust 0.3.12, reference Xray-core v26.11.9.\n' >&2; exit 1; }
 if ! getent group vless-rust >/dev/null; then groupadd --system vless-rust; fi
 if ! id vless-rust >/dev/null 2>&1; then useradd --system --gid vless-rust --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin vless-rust; fi
 install -d -m 0750 -o root -g vless-rust /usr/local/etc/vless-rust /usr/local/etc/vless-rust/nodes
@@ -72,7 +77,7 @@ for config in "$CONF" /usr/local/etc/vless-rust/nodes/node-*/config.json; do
         exit 1
     fi
 done
-for unit in vless-rust.service vless-rust@.service vless-rust-journal-retention.service vless-rust-journal-retention.timer; do
+for unit in venc-tcp.service vless-rust.service vless-rust@.service vless-rust-journal-retention.service vless-rust-journal-retention.timer; do
     path=/etc/systemd/system/$unit
     if [[ ! -f "$path" ]]; then
         for vendor in "/usr/lib/systemd/system/$unit" "/lib/systemd/system/$unit" "/etc/systemd/system/$unit.d"; do
@@ -94,7 +99,7 @@ while read -r unit _; do
     esac
 done <<< "$units"
 SNAPSHOT=$(mktemp -d /tmp/vless-rust-rollback.XXXXXX)
-PATHS=("$CORE" "$IPV4_HELPER" "$CONF" "$UNIT" "$TEMPLATE" "$MANAGER" "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER")
+PATHS=("$CORE" "$IPV4_HELPER" "$TCP_HELPER" "$TCP_UNIT" "$CONF" "$UNIT" "$TEMPLATE" "$MANAGER" "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER")
 for i in "${!PATHS[@]}"; do [[ ! -f "${PATHS[i]}" ]] || cp -p -- "${PATHS[i]}" "$SNAPSHOT/$i"; done
 cleanup() {
     local rc=$? i temporary failed=false
@@ -136,6 +141,8 @@ stage_file() {
 }
 stage_file "$BINARY" "$CORE" 0755 root
 stage_file "$ROOT/prefer-ipv4.sh" "$IPV4_HELPER" 0755 root
+stage_file "$ROOT/venc-tcp.py" "$TCP_HELPER" 0755 root
+stage_file "$ROOT/systemd/venc-tcp.service" "$TCP_UNIT" 0644 root
 stage_file "$ROOT/venc" "$MANAGER" 0755 root
 stage_file "$ROOT/systemd/vless-rust.service" "$UNIT" 0644 root
 stage_file "$ROOT/systemd/vless-rust@.service" "$TEMPLATE" 0644 root

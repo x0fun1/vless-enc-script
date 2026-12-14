@@ -3,7 +3,7 @@ set -Eeuo pipefail
 umask 077
 
 SCRIPT_VERSION="v26.11.26-rust"
-CORE_VERSION="0.3.11"
+CORE_VERSION="0.3.12"
 CORE_REFERENCE="Xray-core v26.11.9"
 BUILD_ROOT=/usr/local/lib/vless-rust-build
 WORK_DIR=''
@@ -87,13 +87,13 @@ chmod 0755 "$binary"
 archive=$WORK_DIR/deploy.tar.gz
 download_verified vless-rust-deploy.tar.gz "$archive"
 mkdir "$WORK_DIR/deploy"
-tar --no-same-owner -xzf "$archive" -C "$WORK_DIR/deploy" -- install.sh venc prefer-ipv4.sh systemd/vless-rust.service systemd/vless-rust@.service systemd/journald-vless-rust.conf systemd/vless-rust-journal-retention.service systemd/vless-rust-journal-retention.timer
-for file in install.sh venc prefer-ipv4.sh systemd/vless-rust.service systemd/vless-rust@.service systemd/journald-vless-rust.conf systemd/vless-rust-journal-retention.service systemd/vless-rust-journal-retention.timer; do
+tar --no-same-owner -xzf "$archive" -C "$WORK_DIR/deploy" -- install.sh venc prefer-ipv4.sh venc-tcp.py systemd/venc-tcp.service systemd/vless-rust.service systemd/vless-rust@.service systemd/journald-vless-rust.conf systemd/vless-rust-journal-retention.service systemd/vless-rust-journal-retention.timer
+for file in install.sh venc prefer-ipv4.sh venc-tcp.py systemd/venc-tcp.service systemd/vless-rust.service systemd/vless-rust@.service systemd/journald-vless-rust.conf systemd/vless-rust-journal-retention.service systemd/vless-rust-journal-retention.timer; do
     [[ -f "$WORK_DIR/deploy/$file" && ! -L "$WORK_DIR/deploy/$file" ]] || fail "Invalid deployment file: $file"
 done
 printf 'Installing core and management menu (no node will be created)...\n'
 bash "$WORK_DIR/deploy/install.sh" --binary "$binary"
-printf '\n安装完成。已有节点保持不变；请选择菜单 1 自行创建节点。\n以后可运行 sudo venc 管理多个节点。\n'
+printf '\n安装完成。已有节点保持不变；请依次选择 1 → 1 创建节点。\n以后可运行 sudo venc 管理多个节点。\n'
 if [[ "$menu" == true ]]; then
     VENC_DEFAULT_PORT=$port VENC_DEFAULT_HOST=$host VENC_DEFAULT_MODE=$mode /usr/local/bin/venc
 fi

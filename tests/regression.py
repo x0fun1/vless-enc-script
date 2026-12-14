@@ -60,6 +60,7 @@ elif kind == "curl":
         if not source: sys.exit(2)
         shutil.copyfile(source, args[args.index("-o") + 1])
     else: print("203.0.113.1")
+elif kind == "journalctl": print("fake journal", *args)
 elif kind == "systemctl":
     with (root / "service-calls.jsonl").open("a") as log: log.write(json.dumps(args) + "\n")
     command, unit = args[0], args[-1]
@@ -144,9 +145,11 @@ class DeploymentInstallerTests(unittest.TestCase):
         for path in ("systemd/journald-vless-rust.conf", "systemd/vless-rust-journal-retention.service", "systemd/vless-rust-journal-retention.timer"):
             self.assertIn(path, source)
         workflow = (ROOT / ".github/workflows/rust-core-release.yml").read_text(encoding="utf-8")
-        for text in ("arch: x86_64", "arch: aarch64", "cargo build --locked --release", "vless-rust-deploy.tar.gz", "systemd/vless-rust@.service", "systemd/journald-vless-rust.conf", "vless-rust-journal-retention.timer", "prefer-ipv4.sh"):
+        for text in ("arch: x86_64", "arch: aarch64", "cargo build --locked --release", "vless-rust-deploy.tar.gz", "systemd/vless-rust@.service", "systemd/journald-vless-rust.conf", "vless-rust-journal-retention.timer", "prefer-ipv4.sh", "venc-tcp.py", "systemd/venc-tcp.service"):
             self.assertIn(text, workflow)
-        self.assertIn("prefer-ipv4.sh", source)
+        for file in ("prefer-ipv4.sh", "venc-tcp.py", "systemd/venc-tcp.service"):
+            self.assertIn(file, source)
+            self.assertIn(file, install)
         self.assertIn('nodes/%i/config.json', (ROOT / "rust-core/systemd/vless-rust@.service").read_text())
 
     def test_install_success_reports_the_validated_core_version(self):
@@ -226,7 +229,7 @@ class ManagerTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(f"#!/usr/bin/env bash\nexec {shlex.quote(sys.executable.replace(chr(92), '/'))} {shlex.quote(fake.as_posix())} {kind} \"$@\"\n", encoding="utf-8", newline="\n")
             path.chmod(0o755)
-        for cmd in ("id", "uname", "getconf", "install", "chown", "flock", "ss", "shuf", "curl", "systemctl"):
+        for cmd in ("id", "uname", "getconf", "install", "chown", "flock", "ss", "shuf", "curl", "systemctl", "journalctl"):
             wrapper(self.mock_bin / cmd, cmd)
         wrapper(self.root / "usr/local/bin/vless-rust", "core")
         ipv4_helper = self.root / "usr/local/bin/prefer-ipv4"
@@ -271,16 +274,16 @@ class ManagerTests(unittest.TestCase):
 
     def test_opening_menu_does_not_create_node(self):
         home = self.run_menu("0\n").stdout
-        for group in ("N. 节点管理", "S. 服务与日志", "M. 系统维护"):
+        for group in ("1. 节点管理", "2. 服务与日志", "3. 系统维护"):
             self.assertIn(group, home)
-        self.assertNotIn("5. 卸载", home)
-        self.assertNotIn("7. 重启", home)
-        result = self.run_menu("n\n0\nS\n0\nm\n0\n1\n0\n0\n")
+        self.assertNotIn("卸载", home)
+        self.assertNotIn("重启", home)
+        result = self.run_menu("1\n0\n2\n0\n3\n0\n1\n1\n0\n0\n")
         self.assertIn(f"VLESS+ENC 多节点管理 v{PACKAGE_VERSION}", result.stdout)
         self.assertIn("1. 创建节点", result.stdout)
-        self.assertIn("7. 重启核心（所有运行中的节点）", result.stdout)
-        self.assertIn("10. 更新脚本并迁移旧版节点", result.stdout)
-        self.assertIn("11. 设置 IPv4 优先（保留 IPv6）", result.stdout)
+        self.assertIn("5. 重启所有运行中的节点", result.stdout)
+        self.assertIn("1. 更新脚本并迁移旧版节点", result.stdout)
+        self.assertIn("2. 设置 IPv4 优先（保留 IPv6）", result.stdout)
         self.assertIn("1. VLESS + Encryption（ML-KEM-768 + X25519）", result.stdout)
         self.assertIn("2. VLESS + Encryption + Reality + XTLS Vision（实验性，ML-KEM-768 + X25519）", result.stdout)
         self.assertNotIn("（实验性，X25519）", result.stdout)
@@ -288,19 +291,32 @@ class ManagerTests(unittest.TestCase):
         self.assertFalse(self.calls())
 
     def test_submenus_scope_actions_and_return_home(self):
-        result = self.run_menu("N\n1\n1\n18443\ns\n4\n1\nS\n6\n1\nN\n3\n\n0\n")
+        result = self.run_menu("1\n1\n1\n18443\n2\n4\n1\n2\n3\n1\n1\n2\n\n0\n")
         self.assertIn("vless://", result.stdout)
         self.assertEqual([c[0] for c in self.calls() if c[0] in ("stop", "start")], ["stop", "start"])
         before = self.configs()
         self.assertEqual(len(before), 1)
-        # Even a following 'y' must never uninstall from the service group.
-        result = self.run_menu("s\n5\ny\n0\nM\n5\nn\n0\n")
+        # The update shortcut is only valid at home. Cancel uninstall with 0.
+        result = self.run_menu("2\n10\n0\n3\n4\n0\n0\n")
         self.assertIn("请输入当前菜单中的选项", result.stderr)
         self.assertEqual(self.configs(), before)
         self.assertFalse(any(call[0] == "disable" for call in self.calls()))
 
+    def test_numeric_menu_status_logs_and_confirmations(self):
+        result = self.run_menu("1\n1\n1\n18443\n2\n1\n1\n2\n2\n1\n0\n")
+        node, = self.configs()
+        self.assertIn(["status", "vless-rust@" + node, "--no-pager"], self.calls())
+        self.assertIn("fake journal --namespace=vless-rust -u vless-rust@" + node, result.stdout)
+        before = self.configs()
+        self.run_menu("1\n3\n1\n\n3\n4\n2\n3\n4\n\n0\n")
+        self.assertEqual(self.configs(), before)
+        self.assertFalse(any(call[0] == "disable" for call in self.calls()))
+        result = self.run_menu("3\n4\n1\n")
+        self.assertIn("已卸载全部节点和核心", result.stdout)
+        self.assertFalse(self.nodes.parent.exists())
+
     def test_restart_core_includes_legacy_and_skips_stopped_nodes(self):
-        self.run_menu("1\n1\n18443\n1\n1\n18444\n4\n2\n0\n")
+        self.run_menu("1\n1\n1\n18443\n1\n1\n1\n18444\n2\n4\n2\n0\n")
         nodes = sorted(self.configs())
         self.assertEqual(len(nodes), 2)
         running_service = "vless-rust@" + nodes[0]
@@ -310,7 +326,7 @@ class ManagerTests(unittest.TestCase):
         state = json.loads(state_path.read_text())
         state["vless-rust"] = "active"
         state_path.write_text(json.dumps(state))
-        result = self.run_menu("7\ny\n0\n")
+        result = self.run_menu("2\n5\n1\n0\n")
         restarts = [call[-1] for call in self.calls() if call[0] in ("restart", "try-restart")]
         self.assertCountEqual(restarts, ["vless-rust", running_service])
         self.assertIn(running_service, result.stdout)
@@ -318,8 +334,8 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(json.loads(state_path.read_text())[stopped_service], "inactive")
 
     def test_restart_core_cancel_does_not_restart_nodes(self):
-        self.run_menu("1\n1\n18443\n0\n")
-        self.run_menu("7\nn\n0\n")
+        self.run_menu("1\n1\n1\n18443\n0\n")
+        self.run_menu("2\n5\n0\n0\n")
         self.assertFalse(any(call[0] in ("restart", "try-restart") for call in self.calls()))
         state = json.loads((self.root / "fake-state.json").read_text())
         node = next(iter(self.configs()))
@@ -342,7 +358,7 @@ class ManagerTests(unittest.TestCase):
                 state = {service: "active" if active_mask & (1 << index) else "inactive" for index, service in enumerate(services)}
                 (self.root / "fake-state.json").write_text(json.dumps(state))
                 (self.root / "service-calls.jsonl").write_text("")
-                self.run_menu("7\ny\n0\n" if active_mask else "7\n0\n")
+                self.run_menu("2\n5\n1\n0\n" if active_mask else "2\n5\n0\n")
                 restarted = [call[-1] for call in self.calls() if call[0] in ("restart", "try-restart")]
                 self.assertCountEqual(restarted, [service for service in services if state[service] == "active"])
                 after = json.loads((self.root / "fake-state.json").read_text())
@@ -351,7 +367,7 @@ class ManagerTests(unittest.TestCase):
 
     def test_idle_prompt_exits_manager_and_releases_session(self):
         update = self.write_update_installer()
-        for inputs, expected in ((b"", None), (b"S\n", "0. 返回主菜单"), (b"1\n", "VLESS + Encryption"), (b"10\n", "版本比较：一致")):
+        for inputs, expected in ((b"", None), (b"2\n", "0. 返回主菜单"), (b"1\n1\n", "VLESS + Encryption"), (b"10\n", "版本比较：一致")):
             with self.subTest(inputs=inputs):
                 process = subprocess.Popen(
                     [BASH, str(MANAGER)], stdin=subprocess.PIPE,
@@ -380,14 +396,14 @@ class ManagerTests(unittest.TestCase):
         original = "# Existing resolver settings\nprecedence ::1/128 50\nprecedence ::ffff:0:0/96 10\n"
         config.write_text(original, encoding="utf-8")
 
-        result = self.run_menu("11\n0\n")
+        result = self.run_menu("3\n2\n0\n")
         self.assertIn("已启用 IPv4 优先", result.stdout)
         enabled = config.read_text(encoding="utf-8")
         self.assertIn("# prefer-ipv4.sh saved: precedence ::1/128 50", enabled)
         self.assertIn("# prefer-ipv4.sh saved: precedence ::ffff:0:0/96 10", enabled)
         self.assertIn("precedence ::ffff:0:0/96 100", enabled)
 
-        self.run_menu("11\n0\n")
+        self.run_menu("3\n2\n0\n")
         self.assertEqual(config.read_text(encoding="utf-8"), enabled)
 
         helper = self.root / "usr/local/bin/prefer-ipv4"
@@ -409,17 +425,17 @@ class ManagerTests(unittest.TestCase):
                     self.assertEqual(config.read_text(encoding="utf-8"), original)
 
     def test_multiple_nodes_survive_create_show_and_delete(self):
-        self.run_menu("1\n1\n18443\n0\n")
+        self.run_menu("1\n1\n1\n18443\n0\n")
         original = self.configs()
-        self.run_menu("1\n2\n18444\nexample.com\nexample.com:443\n\n0\n")
+        self.run_menu("1\n1\n2\n18444\nexample.com\nexample.com:443\n\n0\n")
         combined = self.configs()
         self.assertEqual(len(combined), 2)
         for node, content in original.items(): self.assertEqual(combined[node], content)
-        result = self.run_menu("3\n\n0\n")
+        result = self.run_menu("1\n2\n\n0\n")
         self.assertIn("18443/TCP", result.stdout)
         self.assertIn("18444/TCP", result.stdout)
         self.assertIn("security=reality", result.stdout)
-        self.run_menu("2\n1\ny\n0\n")
+        self.run_menu("1\n3\n1\n1\n0\n")
         remaining = self.configs()
         self.assertEqual(len(remaining), 1)
         for node, content in remaining.items(): self.assertEqual(content, combined[node])
@@ -428,7 +444,7 @@ class ManagerTests(unittest.TestCase):
                 self.assertRegex(call[-1], r"^vless-rust@node-[0-9a-f]{32}$")
 
     def test_mldsa65_remains_an_explicit_opt_in_for_reality_vision_nodes(self):
-        result = self.run_menu("1\n2\n18445\nexample.com\norigin.example.net:443\ny\n0\n")
+        result = self.run_menu("1\n1\n2\n18445\nexample.com\norigin.example.net:443\n1\n0\n")
         configs = [json.loads(content) for content in self.configs().values()]
         self.assertEqual(len(configs), 1)
         self.assertTrue(configs[0]["reality"])
@@ -441,7 +457,7 @@ class ManagerTests(unittest.TestCase):
         self.assertIn("pqv=verify-key", result.stdout)
 
     def test_reality_vision_mlkem_defaults_and_mldsa_disabled(self):
-        self.run_menu("1\n2\n18446\n\n\n\n0\n", VENC_DEFAULT_AUTH="x25519")
+        self.run_menu("1\n1\n2\n18446\n\n\n\n0\n", VENC_DEFAULT_AUTH="x25519")
         configs = [json.loads(content) for content in self.configs().values()]
         self.assertEqual(len(configs), 1)
         self.assertTrue(configs[0]["reality"])
@@ -452,7 +468,7 @@ class ManagerTests(unittest.TestCase):
         self.assertNotIn("reality_mldsa65_seed", configs[0])
 
     def test_random_port_uuid_keys_and_blank_type(self):
-        self.run_menu("1\n\n\n1\n\n\n0\n", VENC_DEFAULT_AUTH="x25519")
+        self.run_menu("1\n1\n\n\n1\n1\n\n\n0\n", VENC_DEFAULT_AUTH="x25519")
         configs = [json.loads(b) for b in self.configs().values()]
         self.assertEqual(len(configs), 2)
         for field in ("listen", "users", "decryption"):
@@ -461,26 +477,26 @@ class ManagerTests(unittest.TestCase):
         self.assertTrue(all(c["auth"] == "mlkem768" for c in configs))
 
     def test_stopped_node_reserves_port_and_invalid_inputs_do_not_modify(self):
-        self.run_menu("1\n1\n18443\n4\n1\n0\n")
+        self.run_menu("1\n1\n1\n18443\n2\n4\n1\n0\n")
         before = self.configs()
-        result = self.run_menu("1\n1\n18443\n1\n1\n65536\n0\n")
+        result = self.run_menu("1\n1\n1\n18443\n1\n1\n1\n65536\n0\n")
         self.assertIn("已分配给其他节点", result.stderr)
         self.assertEqual(self.configs(), before)
         self.assertEqual(sum(call[0] == "enable" for call in self.calls()), 1)
 
     def test_start_failure_removes_only_new_node(self):
-        self.run_menu("1\n1\n18443\n0\n")
+        self.run_menu("1\n1\n1\n18443\n0\n")
         before = self.configs()
-        result = self.run_menu("1\n1\n18444\n0\n", FAKE_START_FAILURE="1")
+        result = self.run_menu("1\n1\n1\n18444\n0\n", FAKE_START_FAILURE="1")
         self.assertIn("仅撤销本次创建", result.stderr)
         self.assertEqual(self.configs(), before)
         self.assertFalse(list(self.nodes.glob(".create.*")))
 
     def test_missing_reality_or_ss_failure_never_creates_node(self):
-        result = self.run_menu("1\n2\n0\n", FAKE_NO_REALITY="1")
+        result = self.run_menu("1\n1\n2\n0\n", FAKE_NO_REALITY="1")
         self.assertIn("不支持 Reality", result.stderr)
         self.assertFalse(self.configs())
-        self.run_menu("1\n1\n18443\n0\n", FAKE_SS_FAILURE="1")
+        self.run_menu("1\n1\n1\n18443\n0\n", FAKE_SS_FAILURE="1")
         self.assertFalse(self.configs())
 
     def test_legacy_configuration_is_not_overwritten(self):
@@ -490,10 +506,10 @@ class ManagerTests(unittest.TestCase):
         legacy.write_text(json.dumps({"listen": "[::]:443", "users": ["old-uuid"], "decryption": "old-secret", "reality": False}))
         (directory / "public-host").write_text("legacy.example.com\n")
         before = legacy.read_bytes()
-        self.run_menu("1\n1\n18443\n0\n", VENC_DEFAULT_HOST="new.example.com")
+        self.run_menu("1\n1\n1\n18443\n0\n", VENC_DEFAULT_HOST="new.example.com")
         self.assertEqual(legacy.read_bytes(), before)
         self.assertEqual((directory / "public-host").read_text(), "legacy.example.com\n")
-        result = self.run_menu("3\n\n0\n")
+        result = self.run_menu("1\n2\n\n0\n")
         self.assertIn("legacy.example.com:443", result.stdout)
         self.assertIn("new.example.com:18443", result.stdout)
 
@@ -503,7 +519,7 @@ class ManagerTests(unittest.TestCase):
         legacy = directory / "config.json"
         legacy.write_text(json.dumps({"listen": "[::]:443", "users": ["old-uuid"], "decryption": "old-secret", "reality": False}))
         before = legacy.read_bytes()
-        result = self.run_menu("1\n1\n18443\n1\n1\n443\n0\n", VENC_DEFAULT_HOST="new.example.com")
+        result = self.run_menu("1\n1\n1\n18443\n1\n1\n1\n443\n0\n", VENC_DEFAULT_HOST="new.example.com")
         self.assertIn("端口 443 已被服务占用或已分配", result.stderr)
         self.assertEqual(legacy.read_bytes(), before)
         self.assertEqual(len(self.configs()), 1)
@@ -527,7 +543,7 @@ class ManagerTests(unittest.TestCase):
         for version in sorted(versions):
             with self.subTest(version=version):
                 update = self.write_update_installer(".".join(map(str, version)))
-                result = self.run_menu("10\nn\n0\n", FAKE_UPDATE_SCRIPT=update.as_posix())
+                result = self.run_menu("3\n1\n0\n0\n", FAKE_UPDATE_SCRIPT=update.as_posix())
                 expected = "版本比较：一致" if version == current else "GitHub 有新版本" if version > current else "当前脚本较新"
                 self.assertIn(expected, result.stdout)
                 self.assertFalse((self.root / "update-called").exists())
@@ -543,7 +559,7 @@ class ManagerTests(unittest.TestCase):
         ):
             with self.subTest(version=version):
                 update = self.write_update_installer(version)
-                result = self.run_menu("10\nn\n0\n", FAKE_UPDATE_SCRIPT=update.as_posix())
+                result = self.run_menu("3\n1\n0\n0\n", FAKE_UPDATE_SCRIPT=update.as_posix())
                 shown_version = "无法识别" if version == "unknown" else f"v{version}"
                 self.assertIn(f"当前脚本版本：v{PACKAGE_VERSION}", result.stdout)
                 self.assertIn(f"GitHub 最新可更新版本：{shown_version}", result.stdout)
@@ -563,7 +579,7 @@ class ManagerTests(unittest.TestCase):
         for status in (1, 2, 22, 127):
             with self.subTest(status=status):
                 update.write_text(f'CORE_VERSION="{PACKAGE_VERSION}"\nexit {status}\n', encoding="utf-8")
-                result = self.run_menu("10\ny\n0\n", FAKE_UPDATE_SCRIPT=update.as_posix())
+                result = self.run_menu("3\n1\n1\n0\n", FAKE_UPDATE_SCRIPT=update.as_posix())
                 self.assertIn("在线更新失败，旧版脚本仍可继续使用", result.stderr)
                 self.assertEqual(legacy.read_bytes(), before)
                 state = json.loads((self.root / "fake-state.json").read_text())
@@ -586,7 +602,7 @@ class ManagerTests(unittest.TestCase):
     def test_update_option_migrates_legacy_node_and_keeps_credentials(self):
         legacy, node_uuid, update = self.prepare_update_with_legacy_node()
         before = legacy.read_bytes()
-        result = self.run_menu("10\ny\n0\n", FAKE_UPDATE_SCRIPT=update.as_posix())
+        result = self.run_menu("3\n1\n1\n0\n", FAKE_UPDATE_SCRIPT=update.as_posix())
         node_id = "node-" + node_uuid.replace("-", "")
         migrated = self.nodes / node_id
         self.assertTrue((self.root / "update-called").exists())
@@ -604,7 +620,7 @@ class ManagerTests(unittest.TestCase):
     def test_failed_legacy_migration_restores_old_service_and_config(self):
         legacy, _, update = self.prepare_update_with_legacy_node()
         before = legacy.read_bytes()
-        result = self.run_menu("10\ny\n0\n", FAKE_UPDATE_SCRIPT=update.as_posix(), FAKE_START_FAILURE="1")
+        result = self.run_menu("3\n1\n1\n0\n", FAKE_UPDATE_SCRIPT=update.as_posix(), FAKE_START_FAILURE="1")
         self.assertIn("旧节点迁移未完成", result.stderr)
         self.assertEqual(legacy.read_bytes(), before)
         self.assertEqual(self.configs(), {})

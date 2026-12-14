@@ -1,6 +1,6 @@
 # 独立 VLESS Encryption Rust 核心
 
-版本 **0.3.11**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
+版本 **0.3.12**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
 
 本项目尚未经过独立安全审计。普通 Encryption 基线和后续实验功能的验证范围分别记录于 [VALIDATION.md](VALIDATION.md)。Debian 13 上的 v0.3.1 systemd 三节点及 NVIDIA target smoke 已完成；临时节点已删除并恢复原 0.2.0 安装。长时间运行、移动网络、其他公网目标和完整 fingerprint parity 尚未验证；off-host 入站测试未做。
 
@@ -105,19 +105,25 @@ REALITY authenticated path currently depends on the configured target: it connec
 bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main/install.sh)
 ```
 
-可用 `--port`、`--host` 和 `--mode` 设置本次菜单会话中新节点的默认值，`--auth` 仅接受 `mlkem768`。脚本下载并校验 GitHub Actions 发布的同版本预编译二进制与部署包，安装核心、`venc`、IPv4 设置脚本和模板后进入菜单。服务器不需要 Rust/Cargo，也不编译源码。`--no-menu` 仅安装 / 更新。只有用户选择菜单 1 后，才生成独立 UUID、密钥、配置和客户端链接，不填写端口则随机选择 `10000–60000` 内未占用且未分配的 TCP 端口。
+可用 `--port`、`--host` 和 `--mode` 设置本次菜单会话中新节点的默认值，`--auth` 仅接受 `mlkem768`。脚本下载并校验 GitHub Actions 发布的同版本预编译二进制与部署包，安装核心、`venc`、IPv4 设置脚本和模板后进入菜单。服务器不需要 Rust/Cargo，也不编译源码。`--no-menu` 仅安装 / 更新。只有用户依次选择 1 → 1 后，才生成独立 UUID、密钥、配置和客户端链接，不填写端口则随机选择 `10000–60000` 内未占用且未分配的 TCP 端口。
 
-菜单类型 1 是普通 Encryption，类型 2 为 REALITY + Vision，两类均使用 ML-KEM-768 + X25519 混合密钥交换和 ML-KEM-768 Encryption 认证。ML-DSA-65 可在类型 2 创建时额外选择开启（默认关闭）。SNI / 目标默认 `www.nvidia.com` / `www.nvidia.com:443`，可以分别自定义。公网地址自动检测，UUID 和密钥自动生成。可直接运行 `sudo venc` 管理节点。主菜单分为 **N 节点管理**（1 创建、3 查看信息、2 删除）、**S 服务与日志**（9 状态、8 日志、6 启动、4 停止、7 重启运行中的节点）、**M 系统维护**（10 更新迁移、11 IPv4 优先、5 卸载全部）。字母不区分大小写，主菜单保留原数字快捷键。子菜单按 0 返回，主菜单按 0 退出。选项 7 会先列出正在运行的节点并要求确认。选项 10 确认后会执行最新版安装器。安装器在更新前检查全部配置，旧 X25519 认证须先通过原核心显式 `configure --rekey` 转换并更新客户端链接，再执行升级。
+菜单类型 1 是普通 Encryption，类型 2 为 REALITY + Vision，两类均使用 ML-KEM-768 + X25519 混合密钥交换和 ML-KEM-768 Encryption 认证。ML-DSA-65 可在类型 2 创建时额外选择开启（默认关闭）。SNI / 目标默认 `www.nvidia.com` / `www.nvidia.com:443`，可以分别自定义。公网地址自动检测，UUID 和密钥自动生成。可直接运行 `sudo venc` 管理节点。主菜单和子菜单均输入数字，每次按回车提交。
+
+- **1 节点管理**（1 创建、2 查看信息和链接、3 删除）
+- **2 服务与日志**（1 状态、2 日志、3 启动、4 停止、5 重启运行中的节点）
+- **3 系统维护**（1 更新迁移、2 IPv4 优先、3 [TCP 测速与调优](../README.md#tcp-测速与调优)、4 卸载全部）
+
+子菜单按 0 返回，主菜单按 0 退出。确认提示中输入 1 执行，输入 0 或直接回车取消。选项 2 → 5 会先列出正在运行的节点并要求确认。选项 3 → 1（主菜单也可输入 10）确认后会执行最新版安装器。安装器在更新前检查全部配置，旧 X25519 认证须先通过原核心显式 `configure --rekey` 转换并更新客户端链接，再执行升级。
 
 菜单及其他交互提示在 20 秒内没有完成输入时会自动退出，释放管理锁。可用 `VENC_INPUT_TIMEOUT_SECONDS` 调整等待秒数；只接受正整数，其他值回退到 20 秒。
 
-菜单 11 在 glibc Linux 上更新 `gai.conf`，为 IPv4 设置较高的地址选择优先级。它备份并保留原有 precedence 规则，IPv6 仍可用。运行 `sudo /usr/local/bin/prefer-ipv4 restore` 可撤销该策略。
+菜单 3 → 2 在 glibc Linux 上更新 `gai.conf`，为 IPv4 设置较高的地址选择优先级。它备份并保留原有 precedence 规则，IPv6 仍可用。运行 `sudo /usr/local/bin/prefer-ipv4 restore` 可撤销该策略。
 
 - 新节点目录：`/usr/local/etc/vless-rust/nodes/node-<32位UUID>/`。
 - 配置：目录内 `config.json`，`root:vless-rust`、`0640`；目录为 `0750`。
 - 公网地址和链接：目录内 `public-host`、`link.txt`，`root`、`0600`。
 - 新节点服务：`vless-rust@node-<32位UUID>.service`，独立系统账户，允许监听低端口。
-- 旧版单节点自动显示为 `legacy`，仍使用原 `config.json`、`public-host` 和 `vless-rust.service`；选择菜单 10 前不改写。菜单 10 会保留 UUID、端口、Encryption/Reality 凭据及原启停状态，将其迁入节点目录并切换到实例服务。旧版配置缺少公网地址时会提示输入。
+- 旧版单节点自动显示为 `legacy`，仍使用原 `config.json`、`public-host` 和 `vless-rust.service`；选择菜单 3 → 1 前不改写。菜单 3 → 1 会保留 UUID、端口、Encryption/Reality 凭据及原启停状态，将其迁入节点目录并切换到实例服务。旧版配置缺少公网地址时会提示输入。
 - 配置仍存在的已停止节点保留端口分配，防止之后重启时冲突；删除节点才释放分配。
 - 创建失败只删除本次新配置，不重启旧节点；无法停止失败的新服务时保留其配置供恢复。
 - 安装器和菜单共享文件锁，避免多个会话并发修改节点 / 分配端口。
@@ -138,7 +144,7 @@ systemctl restart vless-rust@node-<ID>
 
 旧版单节点和所有模板实例统一写入 `vless-rust` 日志命名空间。安装器为此命名空间启用持久存储，并配置 journald 的 `MaxRetentionSec=25h` 与 `MaxFileSec=1h`。项目 timer 每小时轮转并清理超过 25 小时的归档日志，重启后会补跑错过的日历任务。清理服务依赖命名空间 journald，并只对该命名空间的日志目录开放写权限。多留一个小时用于 journal 文件边界，日志至少滚动保留一天，通常约 25–26 小时，不会在某个整点清空当天日志。策略只应用于 vless-rust 节点，不改变主机其他服务的日志设置；空间不足或高日志量触发 journald 空间上限时，实际时长仍可能缩短。
 
-不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.11` release 下载二进制、部署包和 SHA-256 文件。
+不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.12` release 下载二进制、部署包和 SHA-256 文件。
 
 ## 从现有普通节点迁移
 

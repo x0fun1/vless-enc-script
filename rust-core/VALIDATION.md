@@ -209,3 +209,9 @@ v0.3.9 发布后核验发现，本地安装器的成功提示仍写死为 `0.3.7
 - 格式化、Clippy、locked 构建、83 项 Rust 测试、23 个 Z3 模型预期结果、30 项部署和菜单回归通过。CLI 与网络回归通过 21 项，Windows 跳过 1 项 Unix 权限检查。
 - 升版后对该二进制复测 Xray-core v26.11.9 的 12 组互通，覆盖普通 Encryption、Vision、REALITY + Vision、random REALITY + Vision + ML-DSA-65，以及八层中继。升版前同一功能代码的 216 种组合与对照数据见[服务端优化验证](../docs/SERVER_PERFORMANCE.md)。
 - 此处仅记录本地回环验证。Linux 两种架构的构建、单元静态校验和选定回归可在对应标签的 GitHub Actions 记录中核对。未在运行中的 Linux 服务器上执行本版升级。
+
+## v0.3.12 发布前检查（Windows）
+
+- Rust 转发与协议实现无变动。release 构建、格式、Clippy 通过，Rust 测试 83 项通过、1 项默认忽略。CLI 回归 21 项通过，跳过 1 项 Unix 权限检查。普通 Encryption 对 Xray-core v26.11.9 的 15 个客户端变体通过，未实测 v2rayN 或 Shadowrocket 真机。
+- `python tests/regression.py` 的 31 项安装及菜单测试通过。`python tests/tcp_tuning.py` 的 9 项隔离测试覆盖测速单位、固定 RTT、非对称带宽、取消、覆盖、重启重放和失败恢复。测速输入为模拟 JSON，未在用户 VPS 上测速、调参或验证生产吞吐。
+- Linux CI 另运行 `sudo unshare --net -- python3 tests/tcp_netns.py`。只在独立网络命名空间测试 TCP 参数和回环出口，跳过共享的 net.core 项。内核缺少 CAKE 时检查回滚并给出警告。

@@ -1,6 +1,6 @@
 # 开发与仓库维护
 
-当前包版本为 **0.3.11**。实际执行过的检查及平台限制见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)。历史 Debian / systemd 结果适用于文中记录的源代码和二进制。
+当前包版本为 **0.3.12**。实际执行过的检查及平台限制见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)。历史 Debian / systemd 结果适用于文中记录的源代码和二进制。
 
 ## 仓库地图
 
@@ -46,6 +46,7 @@ cargo +1.100.0 build --manifest-path rust-core/Cargo.toml --release --locked
 python rust-core/tools/fetch_reference.py
 python rust-core/tools/regression.py
 python tests/regression.py
+python tests/tcp_tuning.py
 git diff --check
 ```
 
