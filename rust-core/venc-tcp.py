@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -I
 # Managed by the vless-rust installer.
 """On-demand Linux TCP sizing and optional egress shaping for venc."""
+import base64
 import json
 import math
 import os
@@ -18,6 +19,8 @@ CONF = Path('/etc/sysctl.d/99-zz-venc.conf')
 STATE = Path('/var/lib/venc-tcp/settings.json')
 NET = Path('/sys/class/net')
 UNIT = 'venc-tcp.service'
+TIMER = 'venc-tcp.timer'
+PROC = Path('/proc/sys')
 HANDLE = '85ce:'
 MIB = 1 << 20
 RTT = 100
@@ -61,15 +64,31 @@ def rate(value):
     return int(value)
 
 
+def install_speedtest():
+    if not shutil.which('apt-get'):
+        raise RuntimeError('自动安装需要 Debian 或 Ubuntu 的 apt-get')
+    print('正在通过系统软件源安装 speedtest-cli……', flush=True)
+    apt = ('env', 'DEBIAN_FRONTEND=noninteractive', 'apt-get', '-o', 'DPkg::Lock::Timeout=60')
+    previous = os.umask(0o022)
+    try:
+        run(*apt, 'update', timeout=300)
+        run(*apt, '-y', '--no-install-recommends', '--no-remove', 'install', 'speedtest-cli', timeout=600)
+    finally:
+        os.umask(previous)
+
+
 def measure():
+    name = shutil.which('speedtest') or shutil.which('speedtest-cli')
+    if not name:
+        install_speedtest()
+        name = shutil.which('speedtest-cli') or shutil.which('speedtest')
+        if not name:
+            raise RuntimeError('软件包安装后没有找到测速命令')
     # Ookla JSON rates are bytes/s. The Python speedtest-cli uses bits/s.
-    for name in ('speedtest', 'speedtest-cli'):
-        if shutil.which(name):
-            official = 'ookla' in run(name, '--version').lower()
-            args = ['--format=json', '--progress=no'] if official else ['--json']
-            raw = json.loads(run(name, *args, timeout=150))
-            return [rate(rate_bytes(raw[k]) if official else raw[k]) for k in ('download', 'upload')]
-    raise RuntimeError('未安装 Speedtest CLI。可先安装并完成首次授权，或选 2 手动输入带宽。')
+    official = 'ookla' in run(name, '--version').lower()
+    args = ['--format=json', '--progress=no'] if official else ['--secure', '--no-pre-allocate', '--json']
+    raw = json.loads(run(name, *args, timeout=150))
+    return [rate(rate_bytes(raw[k]) if official else raw[k]) for k in ('download', 'upload')]
 
 
 def rate_bytes(part):
@@ -91,7 +110,7 @@ def memory():
 
 
 def current():
-    return {k: ' '.join(run('sysctl', '-n', k).split()) for k in KEYS}
+    return {k: ' '.join((PROC / k.replace('.', '/')).read_text().split()) for k in KEYS}
 
 
 def calculate(speeds, ram, original):
@@ -113,22 +132,6 @@ def calculate(speeds, ram, original):
                 limit=min(8*MIB, ram//128))
 
 
-def conflicts(root=Path('/')):
-    seen = set()
-    for directory in ('etc', 'run', 'usr/local/lib', 'usr/lib', 'lib'):
-        files = sorted((root / directory / 'sysctl.d').glob('*.conf'))
-        if directory == 'etc':
-            files.append(root / 'etc/sysctl.conf')
-        for path in files:
-            if path == CONF or not path.is_file() or path.resolve() in seen:
-                continue
-            seen.add(path.resolve())
-            for i, line in enumerate(path.read_text(errors='replace').splitlines(), 1):
-                key = line.partition('=')[0].strip().lstrip('-').replace('/', '.')
-                if key in KEYS:
-                    print(f'发现同项设置 {path}:{i}  {key}，请注意加载顺序。')
-
-
 def interface():
     routes = json.loads(run('ip', '-j', 'route', 'show', 'default'))
     routes += json.loads(run('ip', '-j', '-6', 'route', 'show', 'default'))
@@ -138,39 +141,38 @@ def interface():
     return devices.pop()
 
 
-def queue(s):
+def root_queue(s):
     entries = json.loads(run('tc', '-j', 'qdisc', 'show', 'dev', s['dev']))
     roots = [q for q in entries if q.get('root')]
     if len(roots) != 1:
         raise RuntimeError('无法识别根队列')
-    root = roots[0]
-    if root.get('kind') == 'cake' and root.get('handle') == HANDLE:
-        return root['options']
-    if root.get('kind') not in ('noqueue', 'pfifo_fast', 'fq_codel', 'fq', 'mq') or any(
-            q.get('handle') != '0:' and q.get('kind') not in ('ingress', 'clsact') for q in entries):
-        raise RuntimeError('已有自定义队列，保留原设置。可只调 TCP 窗口。')
-    return None
+    return roots[0]
 
 
-def check_queue(s, options):
-    if not options or options.get('bandwidth') != s['kbit'] * 125 or options.get('rtt') != RTT * 1000:
-        raise RuntimeError('CAKE 速率或 RTT 与预期不符')
-    if options.get('memlimit') != s['limit']:
-        raise RuntimeError('CAKE 内存上限回读不一致')
-    if 'options' in s and s['options'] != options:
-        raise RuntimeError('队列参数被其他程序修改，停止操作')
+def managed(root):
+    return root.get('kind') == 'cake' and root.get('handle') == HANDLE
+
+
+def matches(s, options):
+    return (options.get('bandwidth') == s['kbit'] * 125
+            and options.get('rtt') == RTT * 1000
+            and options.get('memlimit') == s['limit']
+            and options.get('diffserv', 'besteffort') == 'besteffort'
+            and options.get('flowmode', 'flows') == 'flows')
 
 
 def config(s):
     return '# Managed by venc-tcp\n' + ''.join(f'{k} = {s["values"][k]}\n' for k in KEYS)
 
 
-def save(path, text):
+def save(path, text, mode=0o600):
     path.parent.mkdir(exist_ok=True, mode=0o700)
-    f = tempfile.NamedTemporaryFile('w', dir=path.parent, delete=False)
+    f = tempfile.NamedTemporaryFile('wb', dir=path.parent, delete=False)
     try:
         with f:
-            f.write(text)
+            f.write(text.encode() if isinstance(text, str) else text)
+            if mode != 0o600:
+                os.chmod(f.name, mode)
             f.flush()
             os.fsync(f.fileno())
         os.replace(f.name, path)
@@ -182,121 +184,155 @@ def load():
     if CONF.is_symlink() or STATE.is_symlink() or STATE.parent.is_symlink():
         raise RuntimeError('拒绝操作符号链接')
     if not STATE.exists():
-        if CONF.exists():
-            raise RuntimeError(f'{CONF} 已存在且不属于本工具')
         return None
     s = json.loads(STATE.read_text())
-    if CONF.exists() and CONF.read_text() != config(s):
-        raise RuntimeError(f'{CONF} 已被外部修改，请先核对')
+    if set(s['values']) != set(KEYS) or set(s['original']) != set(KEYS):
+        raise ValueError('TCP 调优状态不完整')
     return s
 
 
 def write_values(values):
+    # A concurrent sysctl reload may race with the first write.
     now = current()
-    for key in KEYS:
-        if now[key] != values[key]:
-            run('sysctl', '-q', '-w', key + '=' + values[key])
-    if current() != values:
-        raise RuntimeError('内核参数回读不一致')
+    for delay in (0, 0.1, 0.2):
+        if now == values:
+            return
+        if delay:
+            time.sleep(delay)
+        for key in KEYS:
+            if now[key] != values[key]:
+                run('sysctl', '-q', '-w', key + '=' + values[key])
+        now = current()
+    if now != values:
+        raise RuntimeError('内核未保留目标值')
+
+
+def enable():
+    run('systemctl', 'enable', UNIT, timeout=45)
+    run('systemctl', 'enable', '--now', TIMER, timeout=45)
+
+
+def disable():
+    run('systemctl', 'disable', '--now', TIMER, timeout=45)
+    run('systemctl', 'disable', UNIT, timeout=45)
+
+
+def ensure_queue(s, fresh):
+    dev = s['dev']
+    if not dev:
+        return
+    if dev != interface():
+        raise RuntimeError('默认出口与保存的接口不同，未变更其他网卡')
+    root = root_queue(s)
+    if managed(root) and matches(s, root['options']):
+        return
+    if root.get('handle', '0:') != '0:' and not managed(root) and not s.get('takeover'):
+        # Existing installations predate consent to replace custom queues.
+        raise RuntimeError('旧版自定义队列可通过选项 4 授权接管')
+    op = 'change' if managed(root) else 'replace'
+    run('tc', 'qdisc', op, 'dev', dev, 'root', 'handle', HANDLE, 'cake',
+        'bandwidth', f'{s["kbit"]}kbit', 'besteffort', 'flows', 'rtt', f'{RTT}ms',
+        'memlimit', str(s['limit']))
+    try:
+        root = root_queue(s)
+        if not managed(root) or not matches(s, root['options']):
+            raise RuntimeError('CAKE 参数回读失败')
+    except BaseException:
+        if fresh and op == 'replace':
+            run('tc', 'qdisc', 'del', 'dev', dev, 'root', 'handle', HANDLE)
+        raise
+
+
+def restore_files(s):
+    if 'previous_conf' in s:
+        save(CONF, base64.b64decode(s['previous_conf'], validate=True), s['previous_mode'])
+    else:
+        CONF.unlink(missing_ok=True)
+    STATE.unlink()
 
 
 def apply(s, fresh=False):
-    dev = s['dev']
-    options = queue(s) if dev else None
-    if dev and dev != interface():
-        raise RuntimeError('默认出口已变更，请先恢复原设置')
-    if options is not None:
-        if fresh:
-            raise RuntimeError('已存在同编号队列')
-        check_queue(s, options)
-    before = current()
-    if fresh and before != s['original']:
-        raise RuntimeError('预览期间内核配置发生变化，请重新计算')
-    created = enabled = False
     if fresh:
+        if CONF.exists():
+            s['previous_conf'] = base64.b64encode(CONF.read_bytes()).decode()
+            s['previous_mode'] = CONF.stat().st_mode & 0o777
         save(STATE, json.dumps(s))
+    enabled = False
     try:
-        if fresh:
-            save(CONF, config(s))
-            enabled = True
-            run('systemctl', 'enable', UNIT, timeout=45)
-        if not CONF.exists():
-            raise RuntimeError('缺少托管配置，请先恢复再设置')
+        text = config(s)
+        if not CONF.exists() or CONF.read_bytes() != text.encode():
+            save(CONF, text)
         write_values(s['values'])
-        if dev and options is None:
-            run('tc', 'qdisc', 'add', 'dev', dev, 'root', 'handle', HANDLE, 'cake',
-                'bandwidth', f'{s["kbit"]}kbit', 'besteffort', 'flows', 'rtt', f'{RTT}ms',
-                'memlimit', str(s['limit']))
-            created = True
-            options = queue(s)
-            check_queue(s, options)
-            s['options'] = options
-            save(STATE, json.dumps(s))
-        if current() != s['values']:
-            raise RuntimeError('检测到其他程序覆盖 TCP 参数')
-    except BaseException:
-        try:
-            if created:
-                run('tc', 'qdisc', 'del', 'dev', dev, 'root', 'handle', HANDLE)
-        finally:
-            write_values(before)
         if fresh:
-            if enabled:
-                run('systemctl', 'disable', UNIT, timeout=45)
-            CONF.unlink(missing_ok=True)
-            STATE.unlink()
+            enabled = True
+            enable()
+        ensure_queue(s, fresh)
+    except BaseException:
+        if fresh:
+            try:
+                if enabled:
+                    disable()
+            finally:
+                write_values(s['original'])
+                restore_files(s)
         raise
-    print('已即时应用并回读验证。' + (f'已限制 {dev} 整机出口。' if dev else '未启用限速。'))
 
 
 def restore(s):
     dev = s['dev']
-    options = queue(s) if dev and (NET / dev).exists() else None
-    if options is not None:
-        check_queue(s, options)
-    now = current()
-    expected = dict(now)
-    for key in KEYS:
-        if now[key] == s['values'][key]:
-            expected[key] = s['original'][key]
-        elif now[key] != s['original'][key]:
-            print('保留外部修改', key)
-    if options is not None:
-        run('tc', 'qdisc', 'del', 'dev', dev, 'root', 'handle', HANDLE)
-    write_values(expected)
-    run('systemctl', 'disable', UNIT, timeout=45)
-    CONF.unlink(missing_ok=True)
-    STATE.unlink()
-    print('已恢复托管参数，移除开机应用设置。')
+    try:
+        disable()
+        if dev and (NET / dev).exists() and managed(root_queue(s)):
+            run('tc', 'qdisc', 'del', 'dev', dev, 'root', 'handle', HANDLE)
+        write_values(s['original'])
+        restore_files(s)
+    except BaseException:
+        enable()
+        raise
+    print('已停用自动维护并恢复原设置。')
+
+
+def confirm(prompt):
+    return read(prompt + ' [回车继续，N 取消]：').lower() in ('', '1', 'y', 'yes')
 
 
 def preview(choice):
     if choice == '1':
-        if read('测速会消耗流量并短时占用带宽。1 开始，0 取消：') != '1':
+        if not confirm('测速会消耗流量，缺少测速工具时自动安装 speedtest-cli。'):
             return
-        print('正在测速，仅提取下载和上传速率……', flush=True)
+        print('正在准备测速，仅提取下载和上传速率……', flush=True)
         speeds = measure()
     else:
-        down = read('下载 Mbps（0 返回）：')
-        if down == '0':
+        down = read('下载 Mbps（N 取消）：')
+        if down.lower() in ('0', 'n'):
             return
-        up = read('上传 Mbps（回车同下载）：') or down
+        up = read('上传 Mbps（回车同下载，N 取消）：') or down
+        if up.lower() in ('0', 'n'):
+            return
         speeds = [rate(float(v)*1e6) for v in (down, up)]
     s = calculate(speeds, memory(), current())
-    conflicts()
     for key in KEYS:
         print(key, s['original'][key], '→', s['values'][key])
-    print('1. 应用 TCP 参数\n2. 应用 TCP 参数并以 CAKE 限制默认网卡全部出口（包括 SSH）\n0. 取消')
-    action = read('请选择：')
-    if action not in ('1', '2'):
-        return
+    print('将写入整机 TCP 参数并自动维护。')
+    action = read('回车直接应用，2 另加 CAKE 出口限速，N 取消：')
     if action == '2':
         s['dev'] = interface()
-        print(f'出口 {s["dev"]}，上限 {s["kbit"]/1000:g} Mbps。队列切换可能瞬时丢包，单核满载时可能降速。')
-    if read('写入整机配置并开机应用？1 确认，0 或回车取消：') == '1':
-        if load() is not None:
-            raise RuntimeError('配置已变化')
-        apply(s, True)
+        print(f'限制 {s["dev"]} 全部出口（含 SSH）至 {s["kbit"]/1000:g} Mbps。切换可能瞬时丢包，单核满载时可能降速。')
+        root = root_queue(s)
+        print(f'CAKE 将接管当前 {root["kind"]} 根队列。关闭整形时使用系统默认队列，自定义队列需由原工具恢复。')
+        if not confirm('应用 TCP 参数并启用 CAKE？'):
+            return
+        s['takeover'] = True
+    elif action == '1':
+        # Keep the v0.3.12 numeric sequence, including its final cancellation.
+        if not confirm('应用 TCP 参数？'):
+            return
+    elif action.lower() not in ('', 'y', 'yes'):
+        return
+    if load() is not None:
+        raise RuntimeError('配置已变化')
+    apply(s, True)
+    print('已应用并启用自动维护。')
 
 
 def main(action):
@@ -311,7 +347,7 @@ def main(action):
         return
     if action != 'menu':
         raise ValueError('请通过 sudo venc 操作')
-    print('\nTCP 调优 · 固定 RTT 100 ms · 使用 85% 带宽\n1. Speedtest 测速计算\n2. 手动输入带宽\n3. 检查状态和冲突\n4. 重新应用\n5. 恢复原设置\n0. 返回主菜单')
+    print('\nTCP 调优 · 固定 RTT 100 ms · 使用 85% 带宽\n1. Speedtest 测速计算\n2. 手动输入带宽\n3. 查看托管状态\n4. 重新应用\n5. 恢复原设置\n0. 返回主菜单')
     choice = read('请选择：')
     if choice in ('1', '2'):
         if s:
@@ -319,32 +355,36 @@ def main(action):
         else:
             preview(choice)
     elif choice == '3':
-        conflicts()
-        print('配置文件', CONF if CONF.exists() else '未写入')
-        for k, v in current().items():
-            print(k, v, '已被覆盖' if s and s['values'][k] != v else '')
         if s:
+            apply(s)
+            print('托管配置', CONF)
             print('原速率（下载、上传 Mbps）', *(r/1e6 for r in s['speeds']))
-            try:
-                print('开机应用', run('systemctl', 'is-enabled', UNIT))
-            except RuntimeError:
-                print('开机应用未启用或无法查询')
+            print('自动维护', run('systemctl', 'is-active', TIMER))
             if s['dev']:
-                if interface() != s['dev']:
-                    print('默认出口已改变')
-                check_queue(s, queue(s))
                 print('CAKE 出口', s['dev'], s['kbit']/1000, 'Mbps')
             else:
                 print('未启用限速')
+        else:
+            print('未启用 TCP 调优。')
+        for k, v in current().items():
+            print(k, v)
     elif choice in ('4', '5'):
         if not s:
             print('未启用 TCP 调优。')
-        elif read('确认重新应用？1 确认，0 取消：' if choice == '4' else '恢复原设置？1 确认，0 取消：') == '1':
-            if choice == '4':
-                run('systemctl', 'enable', UNIT, timeout=45)
-                apply(s)
-            else:
+        elif choice == '5':
+            if confirm('恢复原设置？'):
                 restore(s)
+        else:
+            legacy = s['dev'] and not s.get('takeover')
+            if legacy:
+                print('将接管出口根队列，关闭时使用系统默认队列。自定义队列需由原工具恢复。')
+            if confirm('确认重新应用？'):
+                enable()
+                if legacy:
+                    s['takeover'] = True
+                    save(STATE, json.dumps(s))
+                apply(s)
+                print('已重新应用。')
 
 
 if __name__ == '__main__':
@@ -353,7 +393,13 @@ if __name__ == '__main__':
     os.environ['PATH'] = '/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin'
     try:
         with open('/run/venc-tcp.lock', 'a') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # A scheduled check may overlap with an interactive operation.
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if sys.argv[1:] == ['boot']:
+                    sys.exit(0)
+                raise RuntimeError('TCP 调优正在运行，请稍后重试')
             signal.signal(signal.SIGTERM, signal.default_int_handler)
             signal.signal(signal.SIGHUP, signal.default_int_handler)
             main(sys.argv[1] if len(sys.argv) == 2 else 'menu')

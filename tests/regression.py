@@ -145,9 +145,9 @@ class DeploymentInstallerTests(unittest.TestCase):
         for path in ("systemd/journald-vless-rust.conf", "systemd/vless-rust-journal-retention.service", "systemd/vless-rust-journal-retention.timer"):
             self.assertIn(path, source)
         workflow = (ROOT / ".github/workflows/rust-core-release.yml").read_text(encoding="utf-8")
-        for text in ("arch: x86_64", "arch: aarch64", "cargo build --locked --release", "vless-rust-deploy.tar.gz", "systemd/vless-rust@.service", "systemd/journald-vless-rust.conf", "vless-rust-journal-retention.timer", "prefer-ipv4.sh", "venc-tcp.py", "systemd/venc-tcp.service"):
+        for text in ("arch: x86_64", "arch: aarch64", "cargo build --locked --release", "vless-rust-deploy.tar.gz", "systemd/vless-rust@.service", "systemd/journald-vless-rust.conf", "vless-rust-journal-retention.timer", "prefer-ipv4.sh", "venc-tcp.py", "systemd/venc-tcp.service", "systemd/venc-tcp.timer"):
             self.assertIn(text, workflow)
-        for file in ("prefer-ipv4.sh", "venc-tcp.py", "systemd/venc-tcp.service"):
+        for file in ("prefer-ipv4.sh", "venc-tcp.py", "systemd/venc-tcp.service", "systemd/venc-tcp.timer"):
             self.assertIn(file, source)
             self.assertIn(file, install)
         self.assertIn('nodes/%i/config.json', (ROOT / "rust-core/systemd/vless-rust@.service").read_text())

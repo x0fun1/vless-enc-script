@@ -1,7 +1,7 @@
 # Managed by the vless-rust installer.
 [Unit]
-Description=Verify and apply venc TCP settings once at boot
-After=systemd-sysctl.service network-online.target
+Description=Verify and apply venc TCP settings at boot and on timer
+After=systemd-sysctl.service procps.service tuned.service network-online.target
 Wants=network-online.target
 ConditionPathExists=/var/lib/venc-tcp/settings.json
 

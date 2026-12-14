@@ -2,7 +2,7 @@
 
 独立 Rust 实现的 VLESS Encryption 核心，协议参照 Xray-core `v26.11.9`。支持 TCP、UDP、Mux、XUDP；另提供**实验性的 XTLS Vision（直连 TCP）**和 **REALITY + VLESS Encryption**，REALITY 可选 ML-DSA-65 证书证明。不启动或嵌入 Go Xray。客户端必须支持 VLESS Encryption 的 `encryption` 参数。
 
-当前版本为 **0.3.12**。普通 TCP 和 Mux TCP 的首次出站拨号失败后，服务端等待 50 毫秒再重试。所有节点共享独立的 systemd 日志命名空间，安装器设置约 24 小时滚动保留。
+当前版本为 **0.3.13**。普通 TCP 和 Mux TCP 的首次出站拨号失败后，服务端等待 50 毫秒再重试。所有节点共享独立的 systemd 日志命名空间，安装器设置约 24 小时滚动保留。
 
 0.3.11 降低了 TCP、UDP 和 Mux 的内存开销，缩短了 REALITY 重复连接的等待时间。0.3.12 改为全数字菜单，增加可选的整机 TCP 调优和出口整形。性能对照、客户端互通范围及限制见[服务端优化验证](docs/SERVER_PERFORMANCE.md)。
 
@@ -21,14 +21,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 脚本下载对应架构的预编译核心和同版本部署包，校验 SHA-256，安装核心、服务模板、`venc` 和 IPv4 设置脚本，随后进入菜单。**安装本身不生成节点、UUID、密钥或客户端链接，也不会覆盖已有节点。** 服务器不需要 Rust/Cargo，不进行编译。
 
 ```text
-VLESS+ENC 多节点管理 v0.3.12
+VLESS+ENC 多节点管理 v0.3.13
 1. 节点管理
 2. 服务与日志
 3. 系统维护
 0. 退出
 ```
 
-先输入分类编号，再输入操作编号，每次按回车提交。子菜单按 `0` 返回，主菜单按 `0` 退出。确认提示中，按 `1` 执行，按 `0` 或直接回车取消。主菜单仍可用 `10` 直接检查更新。
+先输入分类编号，再输入操作编号，每次按回车提交。子菜单按 `0` 返回，主菜单按 `0` 退出。TCP 调优按回车继续，输入 `n` 或 `N` 后回车取消。其余确认提示按 `1` 执行，按 `0` 或回车取消。主菜单仍可用 `10` 直接检查更新。
 
 | 主菜单 | 子菜单 |
 | --- | --- |
@@ -36,17 +36,18 @@ VLESS+ENC 多节点管理 v0.3.12
 | 2 服务与日志 | 1 状态，2 日志，3 启动，4 停止，5 重启全部运行中的节点 |
 | 3 系统维护 | 1 更新并迁移旧节点，2 设置 IPv4 优先，3 TCP 测速与调优，4 卸载核心和全部节点 |
 
-旧版 0.3.11 运行 `sudo venc` 后输入 `10`，按旧提示输入 `y` 更新。更新会重启运行中的服务，建议避开视频播放时段。0.3.12 继续使用原有节点和链接，默认不测速、不改 TCP 参数。自动输入菜单编号的脚本需按上表调整。
+旧版 0.3.11 运行 `sudo venc` 后输入 `10`，按旧提示输入 `y` 更新。更新会重启运行中的服务，建议避开视频播放时段。从 0.3.12 更新可选 `3 → 1` 后按 `1`，已启用 TCP 调优的主机会自动维护之前保存的目标。首次安装需从菜单启用调优。自动输入菜单编号的脚本需按上表调整。
 
 ### TCP 测速与调优
 
-在 Debian / Ubuntu 上运行 `sudo venc`，进入 **3 → 3**。按 `1` 调用已经安装并完成授权的 Speedtest CLI，或按 `2` 手填下载和上传 Mbps。按 `3` 查看状态与冲突，`4` 重新应用，`5` 恢复。重新测速前先恢复，避免反复扣除 15%。调优工具依赖 Python 3.8+、procps，整形还需 iproute2 和内核 CAKE 支持。菜单和核心其他功能不依赖 Python。
+在 Debian / Ubuntu 上运行 `sudo venc`，选择 **3 → 3 → 1**。按回车开始测速，预览后再按回车写入整机 TCP 参数。输入 `n` 或 `N` 后回车可取消当前操作。超时或输入中断也会取消。保留旧版 `1` 确认、`0` 取消的输入方式。
 
-- 测速会占用带宽和流量。优先调用 `speedtest`，也支持 `speedtest-cli`。脚本只提取上下行速率，忽略测速延迟，不保存完整测速响应。工具不会代用户接受第三方条款。测速结果只反映当时到测速站的路径。
-- 预览后按 `1` 仅应用 TCP 参数，按 `2` 额外启用 CAKE，按 `0` 放弃。按 `1` 最终确认后才会写入。仅调窗口不会限速。CAKE 按实测上传的 85% 限制默认网卡全部出口，包括 SSH。入站不设限。多出口或已有自定义队列时，优先只调窗口。切换队列可能短时丢包，单核机器需留意 CPU 开销。
+- 测速会占用流量。优先使用已安装的 `speedtest` 或 `speedtest-cli`，缺少时用 APT 更新索引并安装发行版的 `speedtest-cli`，随后继续测速。安装后取消调优会保留测速工具。已有 Ookla CLI 需完成其首次授权。脚本只提取上下行速率。调优依赖 Python 3.8+、procps，整形还需 iproute2 和内核 CAKE 支持。
+- 预览时选 `2` 并回车确认，可让 CAKE 接管默认网卡的根队列，以实测上传的 85% 限制全部出口，包括 SSH。切换时可能短时丢包，单核机器需留意 CPU 开销。停用时恢复系统默认队列，自定义队列需由原工具恢复。旧版用户遇到其他工具接管自定义队列时，可在调优菜单按 `4` 确认接管。
+- 调优菜单按 `2` 手填带宽，`3` 立即复核并查看状态，`4` 重新应用，`5` 停止维护并恢复原设置。重新测速前先恢复，避免重复扣除 15%。
 - 收发分别用下载和上传的 85%，固定 RTT 100 ms。1000 Mbps 对应 850 Mbps，带宽时延积（BDP）为 10,625,000 字节。自动缓冲上限按两倍 BDP 向上取整至 4 KiB，新增上限取可见内存的 1/32 和 64 MiB 中的较小值。保留已有更高值、最小值和初始值。512 MiB 可见内存时为每方向最高 16 MiB，CAKE 队列内存预算 4 MiB。这些是按需使用的上限，多连接总内存仍可能更高。
 - 写入 `/etc/sysctl.d/99-zz-venc.conf`，调整 `tcp_rmem`、`tcp_wmem`、`rmem_max`、`wmem_max`，开启窗口缩放、接收自动调节及 SACK。保持现有拥塞控制算法。只应用这七项并回读，窗口缩放对新建连接生效。首次应用失败尝试回滚。原值与目标存放在 `/var/lib/venc-tcp/settings.json`。
-- `venc-tcp.service` 在系统启动后运行一次，复核参数并恢复托管队列。文件名不能阻止其他工具稍后改值。状态检查列出常用 sysctl 配置目录和 `/etc/sysctl.conf` 里的同项设置，不会删除第三方配置。恢复时保留已经被其他程序改变的内核值。队列或托管文件遭外部修改时可能需要先处理冲突。
+- `venc-tcp.service` 在系统加载网络和内核配置后应用目标，`venc-tcp.timer` 约每 30 秒复核一次。只修复发生变化的参数、托管文件和已选择的 CAKE 队列，复核结束即退出。其他进程写入参数后到下次复核之间存在短暂间隔。恢复时写回初始内核值和原同名文件。
 
 参考 [Linux TCP 参数](https://docs.kernel.org/networking/ip-sysctl.html)、[sysctl.d 加载顺序](https://man7.org/linux/man-pages/man5/sysctl.d.5.html) 和 [CAKE 队列](https://man7.org/linux/man-pages/man8/tc-cake.8.html)。
 
@@ -146,4 +147,4 @@ python3 tools/interop.py --rust target/release/vless-rust --reality --vision --m
 python3 tools/regression.py
 ```
 
-互通测试使用固定的 Xray-core v26.11.9。Windows localhost 和 Debian 13 / `www.nvidia.com` 的结果不代表其他公网目标兼容或完整 fingerprint parity。2026-11-24 的 Debian 13 / systemd 实机记录对应 v0.3.1，尚未在 v0.3.12 上复测实机升级。核心尚未经过独立安全审计；实际验证记录见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)，审计缺口和报告流程见 [SECURITY.md](SECURITY.md)。仓库地图、Windows 前置条件和不可覆盖的版本发布流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+互通测试使用固定的 Xray-core v26.11.9。Windows localhost 和 Debian 13 / `www.nvidia.com` 的结果不代表其他公网目标兼容或完整 fingerprint parity。2026-11-24 的 Debian 13 / systemd 实机记录对应 v0.3.1，尚未在 v0.3.13 上复测实机升级。核心尚未经过独立安全审计；实际验证记录见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)，审计缺口和报告流程见 [SECURITY.md](SECURITY.md)。仓库地图、Windows 前置条件和不可覆盖的版本发布流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。

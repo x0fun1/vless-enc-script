@@ -28,7 +28,7 @@ class Tuning(unittest.TestCase):
         self.output = io.StringIO()
         for manager in (contextlib.redirect_stdout(self.output), patch.multiple(
                 t, CONF=self.root/'etc.conf', STATE=self.root/'data/state.json', NET=self.root,
-                run=self.command, memory=lambda: 512*t.MIB)):
+                run=self.command, current=lambda: self.values.copy(), memory=lambda: 512*t.MIB)):
             manager.__enter__()
             self.addCleanup(manager.__exit__, None, None, None)
 
@@ -42,6 +42,8 @@ class Tuning(unittest.TestCase):
                 raise RuntimeError('write failed')
             self.values[key] = value
         elif args[0] == 'systemctl':
+            if args[1] == 'is-active':
+                return 'active' if self.enabled else 'inactive'
             if args[1] == 'is-enabled':
                 return 'enabled' if self.enabled else 'disabled'
             self.enabled = args[1] == 'enable'
@@ -51,10 +53,10 @@ class Tuning(unittest.TestCase):
             return '[{"dev":"eth0"}]'
         elif args[0:2] == ('tc', '-j'):
             return json.dumps([self.q or dict(root=True, handle='0:', kind='fq_codel')])
-        elif args[:3] == ('tc', 'qdisc', 'add'):
+        elif args[:2] == ('tc', 'qdisc') and args[2] in ('replace', 'change'):
             if self.fail == 'cake':
                 raise RuntimeError('unsupported')
-            self.assertIsNone(self.q)
+            self.assertEqual(bool(self.q and t.managed(self.q)), args[2] == 'change')
             self.assertIn('850000kbit', args)
             self.assertIn('100ms', args)
             self.q = dict(root=True, handle=t.HANDLE, kind='cake', options={
@@ -70,7 +72,7 @@ class Tuning(unittest.TestCase):
         raise AssertionError(args)
 
     def menu(self, *answers):
-        with patch.object(t, 'read', side_effect=answers), patch.object(t, 'conflicts'):
+        with patch.object(t, 'read', side_effect=answers):
             t.main('menu')
 
     def test_bdp_and_cap(self):
@@ -138,12 +140,12 @@ class Tuning(unittest.TestCase):
         self.menu('2', '1000', '', '1', '1')
         self.values[t.KEYS[3]] = '1234567'
         self.menu('3')
-        self.assertIn('已被覆盖', self.output.getvalue())
+        self.assertEqual(self.values, t.load()['values'])
         self.menu('4', '1')
         self.assertEqual(self.values, t.load()['values'])
         self.values[t.KEYS[3]] = '1234567'
         t.main('restore')
-        self.assertEqual(self.values, BASE | {t.KEYS[3]: '1234567'})
+        self.assertEqual(self.values, BASE)
         self.assertFalse(any(call[0] == 'tc' for call in self.calls))
 
     def test_rollback(self):
@@ -155,28 +157,126 @@ class Tuning(unittest.TestCase):
             self.assertFalse(self.enabled)
             self.assertIsNone(t.load())
 
-    def test_keep_foreign_files_and_queue(self):
-        t.CONF.write_text('external')
-        with self.assertRaises(RuntimeError):
-            t.load()
-        self.assertEqual(t.CONF.read_text(), 'external')
-        t.CONF.unlink()
+    def test_takeover_and_restore(self):
+        original = b'# external\nnet.ipv4.tcp_sack = 0\n'
+        t.CONF.write_bytes(original)
         self.q = dict(root=True, handle='1:', kind='htb')
-        with self.assertRaises(RuntimeError):
-            self.menu('2', '1000', '', '2', '1')
+        self.menu('2', '1000', '', '2', 'N')
+        self.assertEqual(t.CONF.read_bytes(), original)
         self.assertEqual(self.q['kind'], 'htb')
+        self.menu('2', '1000', '', '2', '')
+        self.assertTrue(t.managed(self.q))
+        self.q = dict(root=True, handle='2:', kind='fq')
+        t.main('boot')
+        self.assertTrue(t.managed(self.q))
+        self.assertEqual(t.CONF.read_text(), t.config(t.load()))
+        self.menu('5', '')
+        self.assertEqual(t.CONF.read_bytes(), original)
         self.assertEqual(self.values, BASE)
         self.assertIsNone(t.load())
 
-    def test_conflicts(self):
-        folder = self.root/'etc/sysctl.d'
-        folder.mkdir(parents=True)
-        (folder/'99-other.conf').write_text('# net.ipv4.tcp_rmem = 1\n-net/ipv4/tcp_wmem = 2\n')
-        (self.root/'etc/sysctl.conf').write_text('net.core.rmem_max = 1024\n')
-        t.conflicts(self.root)
-        self.assertIn('99-other.conf:2', self.output.getvalue())
-        self.assertIn('sysctl.conf:1', self.output.getvalue())
-        self.assertNotIn('tcp_rmem', self.output.getvalue())
+    def test_upgrade_legacy_cake(self):
+        s = t.calculate([10**9]*2, 512*t.MIB, BASE)
+        s.update(dev='eth0', options={'bandwidth': 106250000, 'rtt': 100000, 'memlimit': 4194304})
+        t.save(t.STATE, json.dumps(s))
+        t.main('boot')
+        self.assertEqual(self.values, s['values'])
+        self.assertTrue(t.managed(self.q))
+        self.q = dict(root=True, handle='1:', kind='htb')
+        t.main('restore')
+        self.assertEqual(self.q['kind'], 'htb')
+        self.assertEqual(self.values, BASE)
+
+    def test_auto_install_and_immediate_measurement(self):
+        names = [None, None, '/usr/bin/apt-get', '/usr/bin/speedtest-cli']
+        raw = json.dumps({'download': 1e9, 'upload': 2e8, 'ping': 91.23})
+        with patch.object(t.shutil, 'which', side_effect=names), patch.object(t, 'run', side_effect=['', '', 'speedtest-cli 2.1.3', raw]) as run:
+            self.assertEqual(t.measure(), [10**9, 200_000_000])
+        update, install, version, test = [call.args for call in run.call_args_list]
+        self.assertEqual(update[-1], 'update')
+        self.assertIn('DEBIAN_FRONTEND=noninteractive', install)
+        self.assertIn('--no-remove', install)
+        self.assertEqual(install[-2:], ('install', 'speedtest-cli'))
+        self.assertEqual(version, ('/usr/bin/speedtest-cli', '--version'))
+        self.assertEqual(test, ('/usr/bin/speedtest-cli', '--secure', '--no-pre-allocate', '--json'))
+
+    def test_failed_install_never_applies_settings(self):
+        for failure in ([RuntimeError('apt')], ['', RuntimeError('install')], ['', '']):
+            with self.subTest(failure=failure), patch.object(t.shutil, 'which', side_effect=[None, None, 'apt-get', None, None]), patch.object(t, 'run', side_effect=failure):
+                with self.assertRaises(RuntimeError):
+                    self.menu('1', '')
+                self.assertIsNone(t.load())
+                self.assertEqual(self.values, BASE)
+
+    def test_enter_default_and_cancel(self):
+        with patch.object(t, 'measure', return_value=[10**9]*2) as measure:
+            for no in ('n', 'N', '0', 'bogus'):
+                self.menu('1', no)
+                self.assertFalse(measure.called)
+                self.menu('2', '1000', '', no)
+                self.menu('2', '1000', '', '2', no)
+                self.assertIsNone(t.load())
+            self.menu('1', '', 'N')
+            self.assertIsNone(t.load())
+            self.menu('1', '', '')
+        self.assertEqual(t.load()['dev'], '')
+        self.assertIsNone(self.q)
+        self.assertIn(('systemctl', 'enable', '--now', t.TIMER), self.calls)
+        self.menu('5', 'n')
+        self.assertTrue(self.enabled)
+        self.menu('4', '')
+        self.menu('5', '')
+        self.assertIn(('systemctl', 'disable', '--now', t.TIMER), self.calls)
+        self.assertIsNone(t.load())
+        self.menu('2', '1000', '', '2', '')
+        self.assertIsNotNone(self.q)
+
+    def test_incomplete_input_never_means_yes(self):
+        for answers in [('1', EOFError), ('2', '1000', '', EOFError), ('2', '1000', '', '2', EOFError)]:
+            with self.assertRaises(EOFError):
+                self.menu(*answers)
+            self.assertIsNone(t.load())
+            self.assertEqual(self.values, BASE)
+
+    def test_steady_state_and_repair(self):
+        self.menu('2', '1000', '', '')
+        self.calls.clear()
+        with patch.object(t, 'save') as save:
+            t.main('boot')
+            self.assertFalse(self.calls)
+            save.assert_not_called()
+        saved = t.STATE.read_bytes()
+        t.CONF.write_bytes(b'external')
+        self.values[t.KEYS[0]] = BASE[t.KEYS[0]]
+        t.main('boot')
+        self.assertEqual(self.values, t.load()['values'])
+        self.assertEqual(t.CONF.read_text(), t.config(t.load()))
+        self.assertEqual(len(self.calls), 1)
+        t.CONF.unlink()
+        t.main('boot')
+        self.assertEqual(t.CONF.read_text(), t.config(t.load()))
+        self.assertEqual(t.STATE.read_bytes(), saved)
+        t.main('restore')
+        t.main('boot')
+        self.assertEqual(self.values, BASE)
+        self.assertFalse(t.CONF.exists())
+
+    def test_repair_cake_once(self):
+        self.menu('2', '1000', '', '2', '')
+        self.calls.clear()
+        self.q['options']['bandwidth'] = 42
+        t.main('boot')
+        t.main('boot')
+        self.assertEqual(self.q['options']['bandwidth'], 106250000)
+        self.assertEqual([c[2] for c in self.calls if c[:2] == ('tc', 'qdisc')], ['change'])
+
+    def test_racing_writer(self):
+        self.menu('2', '1000', '', '')
+        self.calls.clear()
+        with patch.object(t, 'current', side_effect=[BASE, BASE, self.values]), patch.object(t.time, 'sleep'):
+            t.main('boot')
+        writes = [c for c in self.calls if c[-1].startswith(t.KEYS[0]+'=')]
+        self.assertEqual(len(writes), 2)
 
 
 if __name__ == '__main__':

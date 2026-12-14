@@ -1,0 +1,13 @@
+# Managed by the vless-rust installer.
+[Unit]
+Description=Maintain the selected venc TCP settings
+ConditionPathExists=/var/lib/venc-tcp/settings.json
+
+[Timer]
+OnActiveSec=30s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+Unit=venc-tcp.service
+
+[Install]
+WantedBy=timers.target

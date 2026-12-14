@@ -215,3 +215,8 @@ v0.3.9 发布后核验发现，本地安装器的成功提示仍写死为 `0.3.7
 - Rust 转发与协议实现无变动。release 构建、格式、Clippy 通过，Rust 测试 83 项通过、1 项默认忽略。CLI 回归 21 项通过，跳过 1 项 Unix 权限检查。普通 Encryption 对 Xray-core v26.11.9 的 15 个客户端变体通过，未实测 v2rayN 或 Shadowrocket 真机。
 - `python tests/regression.py` 的 31 项安装及菜单测试通过。`python tests/tcp_tuning.py` 的 9 项隔离测试覆盖测速单位、固定 RTT、非对称带宽、取消、覆盖、重启重放和失败恢复。测速输入为模拟 JSON，未在用户 VPS 上测速、调参或验证生产吞吐。
 - Linux CI 另运行 `sudo unshare --net -- python3 tests/tcp_netns.py`。只在独立网络命名空间测试 TCP 参数和回环出口，跳过共享的 net.core 项。内核缺少 CAKE 时检查回滚并给出警告。
+
+## v0.3.13 发布前检查（Windows）
+
+- `cargo build --locked --release --offline` 通过。Rust 单元测试 83 项通过，1 项默认忽略。部署和菜单回归 31 项通过。
+- TCP 测试使用临时目录与模拟命令，覆盖按需安装、回车确认、取消、维护与恢复、旧版状态和 CAKE 参数修复。Linux 发布流程另行验证实际软件包安装、systemd 单元和隔离网络中的 TCP 参数。

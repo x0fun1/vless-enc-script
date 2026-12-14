@@ -9,6 +9,8 @@ CORE=/usr/local/bin/vless-rust
 IPV4_HELPER=/usr/local/bin/prefer-ipv4
 TCP_HELPER=/usr/local/bin/venc-tcp
 TCP_UNIT=/etc/systemd/system/venc-tcp.service
+TCP_TIMER=/etc/systemd/system/venc-tcp.timer
+TCP_TIMER_NEW=false
 CONF=/usr/local/etc/vless-rust/config.json
 MANAGER=/usr/local/bin/venc
 UNIT=/etc/systemd/system/vless-rust.service
@@ -38,13 +40,13 @@ systemd_version=$(systemctl --version | sed -n '1s/^systemd \([0-9][0-9]*\).*/\1
 for path in /usr/local/bin /usr/local/etc /usr/local/etc/vless-rust /usr/local/etc/vless-rust/nodes /etc/systemd /etc/systemd/system; do
     [[ ! -L "$path" && ( ! -e "$path" || -d "$path" ) ]] || { printf 'Invalid install directory: %s\n' "$path" >&2; exit 1; }
 done
-for path in "$CORE" "$IPV4_HELPER" "$TCP_HELPER" "$TCP_UNIT" "$CONF" "$UNIT" "$TEMPLATE" "$MANAGER" "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER"; do
+for path in "$CORE" "$IPV4_HELPER" "$TCP_HELPER" "$TCP_UNIT" "$TCP_TIMER" "$CONF" "$UNIT" "$TEMPLATE" "$MANAGER" "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER"; do
     [[ ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] || { printf 'Invalid install target: %s\n' "$path" >&2; exit 1; }
 done
 if [[ -f "$TCP_HELPER" ]] && ! grep -Fqx '# Managed by the vless-rust installer.' "$TCP_HELPER"; then
     printf 'Refusing to replace unmanaged file: %s\n' "$TCP_HELPER" >&2; exit 1
 fi
-for path in "$TCP_UNIT" "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER"; do
+for path in "$TCP_UNIT" "$TCP_TIMER" "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER"; do
     if [[ -f "$path" ]] && ! grep -Fq '# Managed by the vless-rust installer.' "$path"; then
         printf 'Refusing to replace an unmanaged file: %s\n' "$path" >&2
         exit 1
@@ -55,7 +57,7 @@ if [[ -z "$BINARY" ]]; then
     cargo build --manifest-path "$ROOT/Cargo.toml" --locked --release
     BINARY="$ROOT/target/release/vless-rust"
 fi
-[[ -x "$BINARY" ]] && core_version=$("$BINARY" version) && [[ "$core_version" == 'vless-rust 0.3.12 reference Xray-core v26.11.9' ]] || { printf 'Expected vless-rust 0.3.12, reference Xray-core v26.11.9.\n' >&2; exit 1; }
+[[ -x "$BINARY" ]] && core_version=$("$BINARY" version) && [[ "$core_version" == 'vless-rust 0.3.13 reference Xray-core v26.11.9' ]] || { printf 'Expected vless-rust 0.3.13, reference Xray-core v26.11.9.\n' >&2; exit 1; }
 if ! getent group vless-rust >/dev/null; then groupadd --system vless-rust; fi
 if ! id vless-rust >/dev/null 2>&1; then useradd --system --gid vless-rust --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin vless-rust; fi
 install -d -m 0750 -o root -g vless-rust /usr/local/etc/vless-rust /usr/local/etc/vless-rust/nodes
@@ -77,7 +79,7 @@ for config in "$CONF" /usr/local/etc/vless-rust/nodes/node-*/config.json; do
         exit 1
     fi
 done
-for unit in venc-tcp.service vless-rust.service vless-rust@.service vless-rust-journal-retention.service vless-rust-journal-retention.timer; do
+for unit in venc-tcp.service venc-tcp.timer vless-rust.service vless-rust@.service vless-rust-journal-retention.service vless-rust-journal-retention.timer; do
     path=/etc/systemd/system/$unit
     if [[ ! -f "$path" ]]; then
         for vendor in "/usr/lib/systemd/system/$unit" "/lib/systemd/system/$unit" "/etc/systemd/system/$unit.d"; do
@@ -99,13 +101,14 @@ while read -r unit _; do
     esac
 done <<< "$units"
 SNAPSHOT=$(mktemp -d /tmp/vless-rust-rollback.XXXXXX)
-PATHS=("$CORE" "$IPV4_HELPER" "$TCP_HELPER" "$TCP_UNIT" "$CONF" "$UNIT" "$TEMPLATE" "$MANAGER" "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER")
+PATHS=("$CORE" "$IPV4_HELPER" "$TCP_HELPER" "$TCP_UNIT" "$TCP_TIMER" "$CONF" "$UNIT" "$TEMPLATE" "$MANAGER" "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER")
 for i in "${!PATHS[@]}"; do [[ ! -f "${PATHS[i]}" ]] || cp -p -- "${PATHS[i]}" "$SNAPSHOT/$i"; done
 cleanup() {
     local rc=$? i temporary failed=false
     trap - EXIT
     if ((rc != 0)) && [[ "$COMMITTED" == true ]]; then
         printf 'Install failed; restoring previous files and running nodes.\n' >&2
+        if [[ "$TCP_TIMER_NEW" == true ]]; then systemctl disable --now venc-tcp.timer || failed=true; fi
         if [[ "$RETENTION_TOUCHED" == true ]]; then
             [[ "$TIMER_WAS_ACTIVE" == true ]] || systemctl stop vless-rust-journal-retention.timer || true
             [[ "$TIMER_WAS_ENABLED" == true ]] || systemctl disable vless-rust-journal-retention.timer || true
@@ -143,6 +146,7 @@ stage_file "$BINARY" "$CORE" 0755 root
 stage_file "$ROOT/prefer-ipv4.sh" "$IPV4_HELPER" 0755 root
 stage_file "$ROOT/venc-tcp.py" "$TCP_HELPER" 0755 root
 stage_file "$ROOT/systemd/venc-tcp.service" "$TCP_UNIT" 0644 root
+stage_file "$ROOT/systemd/venc-tcp.timer" "$TCP_TIMER" 0644 root
 stage_file "$ROOT/venc" "$MANAGER" 0755 root
 stage_file "$ROOT/systemd/vless-rust.service" "$UNIT" 0644 root
 stage_file "$ROOT/systemd/vless-rust@.service" "$TEMPLATE" 0644 root
@@ -163,4 +167,10 @@ for unit in "${ACTIVE[@]}"; do
     sleep 3
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] && systemctl is-active --quiet "$unit" && [[ "$pid" == "$(systemctl show --property=MainPID --value "$unit")" ]] || { printf 'Node %s did not stay running.\n' "$unit" >&2; exit 1; }
 done
+# Carry forward an existing opt-in, including v0.3.12 installations.
+if [[ -f /var/lib/venc-tcp/settings.json ]] && systemctl is-enabled --quiet venc-tcp.service; then
+    if ! systemctl is-enabled --quiet venc-tcp.timer; then TCP_TIMER_NEW=true; fi
+    systemctl enable --now venc-tcp.timer
+    systemctl start --no-block venc-tcp.service
+fi
 printf 'Installed %s, venc and prefer-ipv4. Node journals are isolated and automatically retained for about 24 hours.\nRun sudo venc to create or manage nodes.\n' "$core_version"

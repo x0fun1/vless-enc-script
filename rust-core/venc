@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 umask 077
 
-VENC_VERSION="0.3.12"
+VENC_VERSION="0.3.13"
 
 # VENC_ROOT is useful for isolated regression tests; production defaults to /.
 PREFIX=${VENC_ROOT:-}
@@ -10,6 +10,7 @@ CORE=$PREFIX/usr/local/bin/vless-rust
 IPV4_HELPER=$PREFIX/usr/local/bin/prefer-ipv4
 TCP_HELPER=$PREFIX/usr/local/bin/venc-tcp
 TCP_UNIT=$PREFIX/etc/systemd/system/venc-tcp.service
+TCP_TIMER=$PREFIX/etc/systemd/system/venc-tcp.timer
 CONFIG_DIR=$PREFIX/usr/local/etc/vless-rust
 NODES_DIR=$CONFIG_DIR/nodes
 CONFIG=$CONFIG_DIR/config.json
@@ -461,7 +462,7 @@ uninstall_core() {
     if [[ -x "$IPV4_HELPER" ]]; then "$IPV4_HELPER" restore || return 1; fi
     load_nodes
     for id in "${NODE_IDS[@]}"; do systemctl disable --now "$(node_service "$id")" || return 1; done
-    rm -f "$UNIT" "$TEMPLATE" "$CORE" "$IPV4_HELPER" "$TCP_HELPER" "$TCP_UNIT" "$PREFIX/usr/local/bin/venc" "$LINK"
+    rm -f "$UNIT" "$TEMPLATE" "$CORE" "$IPV4_HELPER" "$TCP_HELPER" "$TCP_UNIT" "$TCP_TIMER" "$PREFIX/usr/local/bin/venc" "$LINK"
     rm -rf -- "$CONFIG_DIR"
     systemctl daemon-reload || return 1
     printf '已卸载全部节点和核心；保留 vless-rust 系统账户。\n'
