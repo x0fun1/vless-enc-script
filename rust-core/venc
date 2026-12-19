@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 umask 077
 
-VENC_VERSION="0.3.13"
+VENC_VERSION="0.3.14"
 
 # VENC_ROOT is useful for isolated regression tests; production defaults to /.
 PREFIX=${VENC_ROOT:-}

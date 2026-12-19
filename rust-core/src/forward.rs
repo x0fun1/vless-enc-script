@@ -19,7 +19,7 @@ use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, ReadBuf},
     net::{TcpStream, UdpSocket, lookup_host},
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -253,9 +253,10 @@ pub async fn resolve<'a>(target: &'a Target, limits: &Limits) -> Result<Cow<'a, 
     .with_context(|| format!("failed to get IP address for domain {host}"))?;
     let mut addresses = addresses.take(64).peekable();
     ensure!(addresses.peek().is_some(), "DNS returned no addresses");
-    let addresses: Vec<_> = addresses
+    let mut addresses: Vec<_> = addresses
         .filter(|a| limits.allow_private_destinations || !crate::destination::private_ip(a.ip()))
         .collect();
+    addresses.dedup();
     ensure!(
         !addresses.is_empty(),
         "private destination blocked (all DNS results)"
@@ -314,6 +315,30 @@ where
     dial().await
 }
 
+// The caller enforces one deadline across all attempts. Keep dialing serial
+// within a family, but leave room for another IP when a SYN gets no reply.
+pub(crate) async fn connect_candidates<T, F: Future<Output = io::Result<T>>>(
+    addresses: impl Iterator<Item = SocketAddr>,
+    deadline: Instant,
+    mut connect: impl FnMut(SocketAddr) -> F,
+) -> io::Result<T> {
+    let mut addresses = addresses.peekable();
+    while let Some(address) = addresses.next() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if addresses.peek().is_none() {
+            return connect(address).await;
+        }
+        let slice = (remaining / 2).min(Duration::from_secs(2));
+        if let Ok(Ok(socket)) = timeout(slice, connect(address)).await {
+            return Ok(socket);
+        }
+    }
+    Err(io::ErrorKind::TimedOut.into())
+}
+
 pub async fn connect_tcp(target: &Target, limits: &Limits) -> Result<TcpStream> {
     let addresses = resolve(target, limits)
         .await
@@ -323,15 +348,13 @@ pub async fn connect_tcp(target: &Target, limits: &Limits) -> Result<TcpStream> 
     let addresses = addresses.as_ref();
     let ipv4 = addresses[0].is_ipv4();
     let dual_stack = addresses.iter().any(|a| a.is_ipv4() != ipv4);
-    let family = |v4| async move {
-        let mut last = None;
-        for &address in addresses.iter().filter(|a| a.is_ipv4() == v4) {
-            match TcpStream::connect(address).await {
-                Ok(socket) => return Ok(socket),
-                Err(error) => last = Some(error),
-            }
-        }
-        Err(last.expect("only dial a nonempty address family"))
+    let deadline = Instant::now() + Duration::from_secs(limits.connect_timeout_secs);
+    let family = |v4| {
+        connect_candidates(
+            addresses.iter().copied().filter(move |a| a.is_ipv4() == v4),
+            deadline,
+            TcpStream::connect,
+        )
     };
     let dial = || async {
         if dual_stack {
@@ -340,14 +363,11 @@ pub async fn connect_tcp(target: &Target, limits: &Limits) -> Result<TcpStream> 
             family(ipv4).await
         }
     };
-    let socket = timeout(
-        Duration::from_secs(limits.connect_timeout_secs),
-        retry_tcp_connect(dial),
-    )
-    .await
-    .context("TCP connect timeout")
-    .and_then(|result| result.context("TCP connect failed"))
-    .with_context(|| format!("proxy/freedom: failed to open connection to tcp:{target}"))?;
+    let socket = timeout_at(deadline, retry_tcp_connect(dial))
+        .await
+        .context("TCP connect timeout")
+        .and_then(|result| result.context("TCP connect failed"))
+        .with_context(|| format!("proxy/freedom: failed to open connection to tcp:{target}"))?;
     configure_tcp(&socket, limits).context("configure destination TCP")?;
     Ok(socket)
 }
@@ -403,19 +423,25 @@ impl Activity {
     }
 }
 
+pub(crate) async fn start_forwarding(writer: &mut Writer, limits: &Limits) -> Result<Activity> {
+    timeout(
+        Duration::from_secs(limits.idle_timeout_secs),
+        writer.write_response_header(),
+    )
+    .await
+    .context("proxy/vless/inbound: response header write timeout")?
+    .context("proxy/vless/inbound: failed to encode response header")?;
+    Ok(Activity::new())
+}
+
 pub async fn tcp(
     mut reader: Reader,
     mut writer: Writer,
     target: Target,
     limits: &Limits,
 ) -> Result<()> {
-    let activity = Activity::new();
     let mut socket = connect_tcp(&target, limits).await?;
-    writer
-        .write_response_header()
-        .await
-        .context("proxy/vless/inbound: failed to encode response header")?;
-    let forwarding_started = Instant::now();
+    let activity = start_forwarding(&mut writer, limits).await?;
     let (mut read, mut write) = socket.split();
     let up = async {
         let result: Result<()> = async {
@@ -446,10 +472,7 @@ pub async fn tcp(
             let mut buffer = Zeroizing::new(vec![0; 2048]);
             loop {
                 let n = read.read(&mut buffer).await.with_context(|| {
-                    let idle = activity
-                        .last_forwarded_at()
-                        .max(forwarding_started)
-                        .elapsed();
+                    let idle = activity.last_forwarded_at().elapsed();
                     format!("read from destination (idle_ms={})", idle.as_millis())
                 })?;
                 if n == 0 {
@@ -509,7 +532,6 @@ pub async fn udp(
     target: Target,
     limits: &Limits,
 ) -> Result<()> {
-    let activity = Activity::new();
     let address = resolve(&target, limits)
         .await
         .with_context(|| format!("proxy/freedom: failed to open connection to udp:{target}"))?[0];
@@ -524,10 +546,7 @@ pub async fn udp(
         .connect(address)
         .await
         .context("proxy/freedom: failed to open UDP connection")?;
-    writer
-        .write_response_header()
-        .await
-        .context("proxy/vless/inbound: failed to encode response header")?;
+    let activity = start_forwarding(&mut writer, limits).await?;
     let up = async {
         let result: Result<()> = async {
             let mut buffer = Zeroizing::new(Vec::new());
@@ -769,6 +788,47 @@ mod tests {
                 assert_eq!(start.elapsed(), Duration::from_secs(1));
             });
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_first_ip_leaves_time_for_another_ip() {
+        let first = SocketAddr::from(([192, 0, 2, 1], 443));
+        let second = SocketAddr::from(([192, 0, 2, 2], 443));
+        for (budget_ms, expected_ms) in [(10000, 2000), (1000, 500)] {
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(budget_ms);
+            let result = timeout_at(
+                deadline,
+                connect_candidates(
+                    [first, second].into_iter(),
+                    deadline,
+                    |address| async move {
+                        if address == first {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(address)
+                    },
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(result, second);
+            assert_eq!(start.elapsed(), Duration::from_millis(expected_ms));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_ip_keeps_the_entire_connect_budget() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let address = SocketAddr::from(([192, 0, 2, 1], 443));
+        let socket = connect_candidates(std::iter::once(address), deadline, |a| async move {
+            sleep(Duration::from_secs(9)).await;
+            Ok(a)
+        })
+        .await
+        .unwrap();
+        assert_eq!(socket, address);
     }
 
     #[tokio::test]

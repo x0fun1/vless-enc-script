@@ -10,6 +10,16 @@ use zeroize::Zeroizing;
 type Secret = Arc<Zeroizing<Vec<u8>>>;
 pub const RECORD_PAYLOAD: usize = 8192;
 
+// A TLS write can accept the whole batch while the underlying socket is
+// blocked. Drain it before waiting for the peer. On raw TCP flush is a no-op.
+pub async fn write_flushed(
+    socket: &mut (impl AsyncWrite + Unpin + ?Sized),
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    socket.write_all(bytes).await?;
+    socket.flush().await
+}
+
 fn direct_record_length(header: &[u8; 5]) -> Result<usize> {
     ensure!(
         header[..3] == [23, 3, 3],
@@ -256,7 +266,7 @@ impl Writer {
 
     async fn write_direct(&mut self, payload: &[u8]) -> Result<()> {
         if self.mask.is_none() {
-            self.socket.write_all(payload).await?;
+            write_flushed(&mut *self.socket, payload).await?;
             return Ok(());
         }
         let output = &mut self.buffer;
@@ -285,7 +295,7 @@ impl Writer {
             self.direct_header_len = 0;
         }
         if !output.is_empty() {
-            self.socket.write_all(output).await?;
+            write_flushed(&mut *self.socket, output).await?;
         }
         Ok(())
     }
@@ -325,7 +335,7 @@ impl Writer {
                 mask_header(&mut self.mask, &mut header);
                 self.buffer[offset..offset + 5].copy_from_slice(&header);
             }
-            self.socket.write_all(&self.buffer).await?;
+            write_flushed(&mut *self.socket, &self.buffer).await?;
         }
         Ok(())
     }
@@ -576,6 +586,52 @@ mod tests {
         )
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn stalled_response_header_is_bounded_by_idle_timeout() {
+        let (blocked, _peer) = tokio::io::duplex(1);
+        let secret = Arc::new(Zeroizing::new(vec![47; 96]));
+        let mut writer = Writer::new(
+            blocked,
+            Aead::new(b"DOWN", &secret, Algorithm::Aes),
+            None,
+            secret,
+        );
+        let limits = Limits {
+            idle_timeout_secs: 1,
+            ..Limits::default()
+        };
+        let start = tokio::time::Instant::now();
+        let result = forward::start_forwarding(&mut writer, &limits).await;
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("response header write timeout")
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn buffered_transport_delivers_header_and_tail_without_a_followup_write() {
+        let (mut reader, _, _, mut writer) = pair(Algorithm::Aes).await;
+        writer.socket = Box::new(tokio::io::BufWriter::new(writer.socket));
+        writer.write_response_header().await.unwrap();
+        let mut header = [1; 2];
+        timeout(Duration::from_secs(1), reader.read_exact(&mut header))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(header, [0, 0]);
+        writer.write_all(b"last packet").await.unwrap();
+        let mut bytes = [0; 11];
+        timeout(Duration::from_secs(1), reader.read_exact(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes, b"last packet");
+    }
+
     async fn vision_direct_pair() -> (Reader, Writer, Reader, Writer, SharedState, SharedState) {
         let (mut client_reader, mut client_writer, mut server_reader, mut server_writer) =
             pair(Algorithm::Aes).await;
@@ -723,6 +779,7 @@ mod tests {
     async fn vision_direct_small_records_do_not_wait_for_the_next_record() {
         let (mut client_reader, mut client_writer, mut server_reader, mut server_writer, _, _) =
             vision_direct_pair().await;
+        server_writer.socket = Box::new(tokio::io::BufWriter::new(server_writer.socket));
         let mut record = vec![23, 3, 3, 0, 17];
         record.extend([0xcc; 17]);
         client_writer.write_all(&record).await.unwrap();
@@ -956,6 +1013,60 @@ mod tests {
         client.socket.write_all(&header).await.unwrap();
         client.socket.write_all(&payload).await.unwrap();
         assert!(server.read_some(&mut [0; 1]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn mux_transport_fin_drains_queued_upload_and_delayed_response() {
+        let (mut client_reader, mut client_writer, server_reader, server_writer) =
+            pair(Algorithm::Aes).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut frame = vec![0, 12, 0, 17, 1, 1, 1];
+        frame.extend_from_slice(&port.to_be_bytes());
+        frame.extend_from_slice(&[1, 127, 0, 0, 1, 0, 2, 1, 2]);
+        let destination = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut upload = vec![];
+            socket.read_to_end(&mut upload).await.unwrap();
+            assert_eq!(upload, [1, 2]);
+            socket.write_all(b"ack").await.unwrap();
+        };
+        let limits = Limits {
+            allow_private_destinations: true,
+            half_close_timeout_secs: 1,
+            ..Limits::default()
+        };
+        let budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let forwarding = crate::mux::serve(server_reader, server_writer, &limits, budget.clone());
+        let client = async {
+            client_writer.write_all(&frame).await.unwrap();
+            client_writer.shutdown().await.unwrap();
+            let mut header = [1; 2];
+            client_reader.read_exact(&mut header).await.unwrap();
+            assert_eq!(header, [0, 0]);
+            let mut data = Vec::new();
+            loop {
+                let mut meta = [0; 6];
+                client_reader.read_exact(&mut meta).await.unwrap();
+                if meta == [0, 4, 0, 17, 3, 0] {
+                    break;
+                }
+                assert_eq!(meta, [0, 4, 0, 17, 2, 1]);
+                let n = client_reader.u16().await.unwrap() as usize;
+                let mut payload = vec![0; n];
+                client_reader.read_exact(&mut payload).await.unwrap();
+                data.extend(payload);
+            }
+            assert_eq!(data, b"ack");
+            assert!(client_reader.read_chunk(1).await.unwrap().is_empty());
+        };
+        timeout(Duration::from_secs(3), async {
+            let (_, result, _) = tokio::join!(destination, forwarding, client);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(budget.available_permits(), 1);
     }
 
     #[tokio::test]

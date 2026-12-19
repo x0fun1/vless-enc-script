@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::Arc,
 };
@@ -183,6 +183,34 @@ async fn tcp_stream(
     Ok(())
 }
 
+// Remember only destinations this stream sent to. A long-lived XUDP
+// association can visit many more peers than fit in the reply allowlist.
+#[derive(Default)]
+struct UdpPeers {
+    recent: HashMap<SocketAddr, u64>,
+    sequence: u64,
+}
+
+impl UdpPeers {
+    fn sent(&mut self, address: SocketAddr) {
+        if self.recent.len() == 64 && !self.recent.contains_key(&address) {
+            let oldest = *self.recent.iter().min_by_key(|(_, tick)| **tick).unwrap().0;
+            self.recent.remove(&oldest);
+        }
+        self.sequence = self.sequence.saturating_add(1);
+        self.recent.insert(address, self.sequence);
+    }
+
+    fn received(&mut self, address: &SocketAddr) -> bool {
+        let Some(tick) = self.recent.get_mut(address) else {
+            return false;
+        };
+        self.sequence = self.sequence.saturating_add(1);
+        *tick = self.sequence;
+        true
+    }
+}
+
 async fn udp_stream(
     id: u16,
     default: &Target,
@@ -197,7 +225,7 @@ async fn udp_stream(
     socket.bind(&"[::]:0".parse::<SocketAddr>()?.into())?;
     let socket = UdpSocket::from_std(socket.into())?;
     // Both directions are polled in this task. No lock spans an await.
-    let allowed = std::sync::Mutex::new(HashSet::new());
+    let allowed = std::sync::Mutex::new(UdpPeers::default());
     let up = async {
         while let Some(data) = incoming.recv().await {
             ensure!(data.payload.len() <= 65507, "Mux UDP datagram too large");
@@ -209,18 +237,14 @@ async fn udp_stream(
                 SocketAddr::V4(a) => SocketAddr::new(IpAddr::V6(a.ip().to_ipv6_mapped()), a.port()),
                 a => a,
             };
-            {
-                let mut peers = allowed.lock().unwrap_or_else(|e| e.into_inner());
-                ensure!(
-                    peers.len() < 64 || peers.contains(&address),
-                    "XUDP peer limit reached"
-                );
-                peers.insert(address);
-            }
             socket
                 .send_to(&data.payload, address)
                 .await
                 .context("send UDP datagram to destination")?;
+            allowed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sent(address);
             activity.touch();
         }
         Ok::<_, anyhow::Error>(())
@@ -231,7 +255,7 @@ async fn udp_stream(
                 let known = allowed
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .contains(&source);
+                    .received(&source);
                 (known && !data.is_empty())
                     .then(|| Zeroizing::new(response(id, data, Some(source))))
             })
@@ -257,8 +281,7 @@ pub async fn serve(
     limits: &Limits,
     budget: Arc<Semaphore>,
 ) -> Result<()> {
-    let activity = Arc::new(Activity::new());
-    writer.write_response_header().await?;
+    let activity = Arc::new(forward::start_forwarding(&mut writer, limits).await?);
     let (out, mut outgoing) = mpsc::channel::<Zeroizing<Vec<u8>>>(2);
     let mut tasks = JoinSet::new();
     let mut streams: HashMap<u16, Stream> = HashMap::new();
@@ -268,7 +291,7 @@ pub async fn serve(
             writer.write_all(&packet).await?;
             activity.touch();
         }
-        Ok::<_, anyhow::Error>(())
+        writer.shutdown().await
     };
     let read = async {
         let mut meta = Vec::new();
@@ -284,7 +307,14 @@ pub async fn serve(
                     },
                     result = &mut next => match result? {
                         Some(f) => break f,
-                        None => return Ok::<_, anyhow::Error>(()),
+                        None => {
+                            // A clean transport FIN leaves the client able to
+                            // read. Close upload channels but keep workers and
+                            // their output senders alive for the final replies.
+                            streams.clear();
+                            drop(out);
+                            return Ok::<_, anyhow::Error>(());
+                        }
                     }
                 }
             };
@@ -372,7 +402,15 @@ pub async fn serve(
             }
         }
     };
-    tokio::select! { r = read => r, r = write => r, r = activity.idle(limits.idle_timeout_secs) => r }
+    tokio::pin!(write);
+    tokio::select! {
+        r = read => {
+            r?;
+            activity.drain_after_eof(&mut write, limits.half_close_timeout_secs, "Mux downlink").await
+        }
+        r = &mut write => r,
+        r = activity.idle(limits.idle_timeout_secs) => r,
+    }
     // Dropping JoinSet aborts all stream tasks and releases global permits.
 }
 
@@ -382,6 +420,24 @@ mod tests {
     use proptest::prelude::*;
     use std::time::Duration;
     use tokio::time::timeout;
+
+    #[test]
+    fn xudp_rotates_old_peers_and_rejects_unknown_sources() {
+        let peer = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let mut peers = UdpPeers::default();
+        for port in 1..=64 {
+            peers.sent(peer(port));
+        }
+        assert!(!peers.received(&peer(65)));
+        assert!(peers.received(&peer(1)));
+        peers.sent(peer(2));
+        peers.sent(peer(65));
+        assert_eq!(peers.recent.len(), 64);
+        assert!(!peers.received(&peer(3)));
+        for port in [1, 2, 64, 65] {
+            assert!(peers.received(&peer(port)));
+        }
+    }
 
     proptest! {
         #[test]

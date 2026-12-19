@@ -4,7 +4,7 @@ use crate::{
     config::{Appearance, EncryptionConfig, Limits},
     crypto::{Aead, Algorithm, HeaderMask, header_mask, mask_from_key},
     expiring::ExpiringCache,
-    record::{Reader, Writer},
+    record::{Reader, Writer, write_flushed},
 };
 use anyhow::{Context, Result, ensure};
 use ctr::cipher::StreamCipher;
@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
@@ -64,7 +64,7 @@ pub struct Server {
     keys: Vec<AuthKey>,
     relays_length: usize,
     appearance: Appearance,
-    lifetime: u16,
+    advertised_lifetime: u16,
     limits: Limits,
     sessions: Mutex<ExpiringCache<[u8; 16], Session>>,
 }
@@ -86,15 +86,21 @@ impl Server {
             });
         }
         let relays_length = keys.len() * (AUTH_CIPHERTEXT_BYTES + 32) - 32;
+        // Plan for eight new requests/s per ticket, not a connection rate
+        // limit. A client cannot renew in a resumed handshake. Give it time
+        // to rotate before the replay set fills, plus up to 2s in transit.
+        let by_budget = (limits.max_resumes_per_session / 8).max(1) as u16;
+        let transit = (config.lifetime / 2).min(2);
+        let advertised_lifetime = (config.lifetime - transit).min(by_budget);
         let sessions = ExpiringCache::new(
             limits.max_sessions,
-            Duration::from_secs(config.lifetime.into()),
+            Duration::from_secs((advertised_lifetime + transit).into()),
         );
         Ok(Self {
             keys,
             relays_length,
             appearance: config.appearance,
-            lifetime: config.lifetime,
+            advertised_lifetime,
             limits,
             sessions: Mutex::new(sessions),
         })
@@ -112,8 +118,8 @@ impl Server {
         OsRng.fill_bytes(&mut ticket);
         // Do not evict live tickets to make room: that interrupts a valid 0-RTT
         // client. Advertise 1-RTT when the bounded cache cannot accept a ticket.
-        ticket[..2].copy_from_slice(&self.lifetime.to_be_bytes());
-        if self.lifetime == 0 {
+        ticket[..2].copy_from_slice(&self.advertised_lifetime.to_be_bytes());
+        if self.advertised_lifetime == 0 {
             return ticket;
         }
         let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
@@ -217,7 +223,7 @@ impl Server {
             ))
         };
         if length == 32 {
-            ensure!(self.lifetime != 0, "0-RTT disabled");
+            ensure!(self.advertised_lifetime != 0, "0-RTT disabled");
             let mut encrypted_ticket = [0; 32];
             socket.read_exact(&mut encrypted_ticket).await?;
             let ticket_context = encrypted_ticket;
@@ -227,7 +233,7 @@ impl Server {
                 Err(e) => {
                     // A deliberately invalid record header causes official clients
                     // to invalidate their cached ticket and perform a fresh handshake.
-                    socket.write_all(&[0; 32]).await?;
+                    write_flushed(&mut socket, &[0; 32]).await?;
                     if resume_requires_new_handshake(&e) {
                         return Err(e.context(RetryRequired));
                     }
@@ -236,7 +242,7 @@ impl Server {
             };
             let mut server_random = [0; 16];
             OsRng.fill_bytes(&mut server_random);
-            socket.write_all(&server_random).await?;
+            write_flushed(&mut socket, &server_random).await?;
             let up = Aead::new(&ticket_context, &united, algorithm);
             let down = Aead::new(&server_random, &united, algorithm);
             return finish(socket, united, up, down, &server_random, true);
@@ -277,7 +283,7 @@ impl Server {
             server_hello.extend_from_slice(field);
             down.seal(&mut server_hello, offset, &[], None)?;
         }
-        socket.write_all(&server_hello).await?;
+        write_flushed(&mut socket, &server_hello).await?;
         let mut client_pad_len = [0; 18];
         socket.read_exact(&mut client_pad_len).await?;
         nfs_aead.open(&mut client_pad_len, &[], None)?;
@@ -321,7 +327,7 @@ mod tests {
             for _ in 0..requests {
                 let ticket = server.ticket(Zeroizing::new([41; 64]));
                 if accepted.len() < capacity {
-                    prop_assert_eq!(u16::from_be_bytes(ticket[..2].try_into().unwrap()), 600);
+                    prop_assert_eq!(u16::from_be_bytes(ticket[..2].try_into().unwrap()), 128);
                     accepted.push(ticket);
                 } else {
                     prop_assert_eq!(&ticket[..2], &[0, 0]);
@@ -337,6 +343,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ticket_lifetime_reserves_transit_time_and_preserves_short_settings() {
+        for (lifetime, budget, expected) in [
+            (0, 1024, 0),
+            (1, 1024, 1),
+            (2, 1024, 1),
+            (3, 1024, 2),
+            (10, 1024, 8),
+            (600, 1024, 128),
+            (600, 1, 1),
+            (65535, 4096, 512),
+        ] {
+            let server = configured_instance(1, lifetime, budget);
+            let ticket = server.ticket(Zeroizing::new([41; 64]));
+            assert_eq!(
+                u16::from_be_bytes(ticket[..2].try_into().unwrap()),
+                expected
+            );
+            assert_eq!(server.resume(ticket, &[43; 32]).is_ok(), lifetime != 0);
+        }
+    }
     #[test]
     fn concurrent_resume_of_one_nfs_has_one_winner() {
         let server = Arc::new(instance(1));
@@ -362,13 +389,21 @@ mod tests {
         );
     }
     fn instance(max_sessions: usize) -> Server {
+        configured_instance(max_sessions, 600, 1024)
+    }
+    fn configured_instance(
+        max_sessions: usize,
+        lifetime: u16,
+        max_resumes_per_session: usize,
+    ) -> Server {
         let config = EncryptionConfig {
             appearance: Appearance::Native,
-            lifetime: 600,
+            lifetime,
             keys: vec![Zeroizing::new(vec![42; 64])],
         };
         let limits = Limits {
             max_sessions,
+            max_resumes_per_session,
             ..Limits::default()
         };
         Server::new(config, limits).unwrap()

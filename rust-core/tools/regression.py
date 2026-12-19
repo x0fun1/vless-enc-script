@@ -433,6 +433,44 @@ class Regression(unittest.TestCase):
                         s.close()
             self.assertIn("handshake timeout", (d / "server.log").read_text())
 
+    def test_xray_rotates_ticket_without_interrupting_the_live_stream(self):
+        with service(Echo) as target, tempfile.TemporaryDirectory() as directory:
+            d = pathlib.Path(directory)
+            node, socks = port(), port()
+            config = self.config(node, allow_private_destinations=True, max_resumes_per_session=16)
+            config["log_connections"] = True
+            client = {
+                "inbounds": [{"listen": "127.0.0.1", "port": socks, "protocol": "socks"}],
+                "outbounds": [{
+                    "protocol": "vless",
+                    "settings": {"address": "127.0.0.1", "port": node,
+                                 "id": config["users"][0], "encryption": self.keys["encryption"]},
+                    "mux": {"enabled": False, "concurrency": -1, "xudpConcurrency": -1},
+                }],
+            }
+            (d / "server.json").write_text(json.dumps(config))
+            (d / "client.json").write_text(json.dumps(client))
+            def exchange(stream, data):
+                stream.sendall(data)
+                self.assertEqual(exact(stream, len(data)), data)
+            with process(RUST, d / "server.json", d / "server.log") as server:
+                wait_port(node, server)
+                with process(XRAY, d / "client.json", d / "client.log") as reference:
+                    wait_port(socks, reference)
+                    with socks_connect(socks, target) as live:
+                        exchange(live, b"before")
+                        with socks_connect(socks, target) as resumed:
+                            exchange(resumed, b"resume")
+                        # With 16 replay slots the announced lifetime is 2s.
+                        time.sleep(2.2)
+                        with socks_connect(socks, target) as fresh:
+                            exchange(fresh, b"new")
+                        exchange(live, b"after")
+            log = (d / "server.log").read_text()
+            self.assertEqual(log.count("handshake=1rtt"), 2)
+            self.assertEqual(log.count("handshake=0rtt"), 1)
+            self.assertNotIn("event=0rtt_retry", log)
+
     def denial(self, wrong_user):
         with service(Echo) as target, tempfile.TemporaryDirectory() as directory:
             d = pathlib.Path(directory)

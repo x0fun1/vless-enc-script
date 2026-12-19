@@ -511,25 +511,17 @@ impl Server {
         );
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-        let mut last_error = None;
-        for address in candidates {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match timeout(remaining, TcpStream::connect(address)).await {
-                Ok(Ok(socket)) => return Ok(socket),
-                Ok(Err(error)) => last_error = Some(error),
-                Err(_) => {
-                    last_error = Some(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "REALITY target connect budget exhausted",
-                    ));
-                    break;
-                }
-            }
-        }
-        Err(last_error.context("connect REALITY target failed")?.into())
+        tokio::time::timeout_at(
+            deadline,
+            crate::forward::connect_candidates(
+                candidates.into_iter(),
+                deadline,
+                TcpStream::connect,
+            ),
+        )
+        .await
+        .context("REALITY target connect budget exhausted")?
+        .context("connect REALITY target failed")
     }
 
     fn validate_target_address(
