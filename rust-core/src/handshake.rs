@@ -1,7 +1,7 @@
 // Wire behavior follows Xray-core v26.11.9, proxy/vless/encryption/server.go.
 // SPDX-License-Identifier: MPL-2.0
 use crate::{
-    config::{Appearance, EncryptionConfig, Limits},
+    config::{Appearance, DEFAULT_RESUMES, EncryptionConfig, Limits},
     crypto::{Aead, Algorithm, HeaderMask, header_mask, mask_from_key},
     expiring::ExpiringCache,
     record::{Reader, Writer, write_flushed},
@@ -26,6 +26,8 @@ use zeroize::Zeroizing;
 type KemSecret = ml_kem::DecapsulationKey<MlKem768>;
 type KemPublic = ml_kem::EncapsulationKey<MlKem768>;
 const AUTH_CIPHERTEXT_BYTES: usize = 1088;
+// Upper bound even if a future allocator leaves more spare slots.
+const BURST_CEILING: usize = 1792;
 
 #[derive(Debug)]
 pub struct RetryRequired;
@@ -65,7 +67,8 @@ pub struct Server {
     relays_length: usize,
     appearance: Appearance,
     advertised_lifetime: u16,
-    limits: Limits,
+    resume_budget: usize,
+    allow_burst: bool,
     sessions: Mutex<ExpiringCache<[u8; 16], Session>>,
 }
 
@@ -101,7 +104,9 @@ impl Server {
             relays_length,
             appearance: config.appearance,
             advertised_lifetime,
-            limits,
+            resume_budget: limits.max_resumes_per_session,
+            allow_burst: limits.max_resumes_per_session == DEFAULT_RESUMES
+                && !limits.strict_resume_limit,
             sessions: Mutex::new(sessions),
         })
     }
@@ -141,8 +146,13 @@ impl Server {
         let s = sessions
             .get_mut(&ticket, Instant::now())
             .context("expired or unknown session ticket")?;
+        // A resumed handshake cannot deliver a new ticket. Bridge short
+        // bursts with already allocated slots, never evict a live replay
+        // record or extend the expiry, and keep custom limits strict.
+        let used = s.seen.len();
         ensure!(
-            s.seen.len() < self.limits.max_resumes_per_session,
+            used < self.resume_budget
+                || (self.allow_burst && used < BURST_CEILING && used < s.seen.capacity()),
             "session replay cache limit reached; renegotiation needed"
         );
         ensure!(s.seen.insert(*nfs), "session replay detected");
@@ -307,8 +317,7 @@ mod tests {
         fn resumed_nfs_is_accepted_exactly_once_within_budget(
             budget in 1usize..17, values in prop::collection::vec(0u8..24, 0..100)
         ) {
-            let mut server = instance(1);
-            server.limits.max_resumes_per_session = budget;
+            let server = configured_instance(1, 600, budget);
             let ticket = server.ticket(Zeroizing::new([41; 64]));
             let mut seen = HashSet::new();
             for value in values {
@@ -364,6 +373,67 @@ mod tests {
             assert_eq!(server.resume(ticket, &[43; 32]).is_ok(), lifetime != 0);
         }
     }
+    #[test]
+    fn default_ticket_uses_spare_capacity_without_growing_or_forgetting_replays() {
+        let server = instance(1);
+        let ticket = server.ticket(Zeroizing::new([41; 64]));
+        let nonce = |i: u32| {
+            let mut nfs = [0; 32];
+            nfs[..4].copy_from_slice(&i.to_be_bytes());
+            nfs
+        };
+        let capacity = || {
+            server
+                .sessions
+                .lock()
+                .unwrap()
+                .get_mut(&ticket, Instant::now())
+                .unwrap()
+                .seen
+                .capacity()
+        };
+        for i in 1..=1024 {
+            server.resume(ticket, &nonce(i)).unwrap();
+        }
+        let before = capacity();
+        server.resume(ticket, &nonce(1025)).unwrap();
+        assert!(server.resume(ticket, &nonce(1)).is_err());
+        assert!(server.resume(ticket, &nonce(1025)).is_err());
+        for i in 1026..=BURST_CEILING as u32 {
+            server.resume(ticket, &nonce(i)).unwrap();
+        }
+        assert_eq!(capacity(), before);
+        let error = server
+            .resume(ticket, &nonce(BURST_CEILING as u32 + 1))
+            .unwrap_err();
+        assert!(resume_requires_new_handshake(&error));
+        assert_eq!(capacity(), before);
+    }
+
+    #[test]
+    fn strict_limit_keeps_the_original_cutoff_even_with_free_slots() {
+        let limits: Limits =
+            serde_json::from_str(r#"{"max_resumes_per_session":1024,"strict_resume_limit":true}"#)
+                .unwrap();
+        let server = Server::new(
+            EncryptionConfig {
+                appearance: Appearance::Native,
+                lifetime: 600,
+                keys: vec![Zeroizing::new(vec![42; 64])],
+            },
+            limits,
+        )
+        .unwrap();
+        let ticket = server.ticket(Zeroizing::new([41; 64]));
+        for i in 0..DEFAULT_RESUMES {
+            let mut nfs = [0; 32];
+            nfs[..4].copy_from_slice(&(i as u32).to_be_bytes());
+            server.resume(ticket, &nfs).unwrap();
+        }
+        let error = server.resume(ticket, &[255; 32]).unwrap_err();
+        assert!(resume_requires_new_handshake(&error));
+    }
+
     #[test]
     fn concurrent_resume_of_one_nfs_has_one_winner() {
         let server = Arc::new(instance(1));

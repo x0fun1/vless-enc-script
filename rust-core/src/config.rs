@@ -6,6 +6,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+pub const DEFAULT_RESUMES: usize = 1024;
 
 fn read_limited(reader: impl Read) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(Vec::new());
@@ -91,6 +92,8 @@ pub struct Limits {
     pub max_handshakes: usize,
     pub max_sessions: usize,
     pub max_resumes_per_session: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub strict_resume_limit: bool,
     pub max_mux_streams: usize,
     pub handshake_timeout_secs: u64,
     pub connect_timeout_secs: u64,
@@ -108,7 +111,8 @@ impl Default for Limits {
             max_connections: 1024,
             max_handshakes: 32,
             max_sessions: 1024,
-            max_resumes_per_session: 1024,
+            max_resumes_per_session: DEFAULT_RESUMES,
+            strict_resume_limit: false,
             max_mux_streams: 32,
             handshake_timeout_secs: 15,
             connect_timeout_secs: 10,
@@ -246,6 +250,15 @@ mod tests {
             let expected = (1..=8).contains(&lengths.len()) && lengths.iter().all(|length| *length == 64);
             prop_assert_eq!(EncryptionConfig::parse(&value).is_ok(), expected);
         }
+    }
+
+    #[test]
+    fn legacy_limits_roundtrip_without_new_fields() {
+        let limits: Limits = serde_json::from_str(r#"{"max_resumes_per_session":1024}"#).unwrap();
+        assert!(!limits.strict_resume_limit);
+        let value = serde_json::to_value(limits).unwrap();
+        assert_eq!(value["max_resumes_per_session"], 1024);
+        assert!(value.get("strict_resume_limit").is_none());
     }
 
     #[test]

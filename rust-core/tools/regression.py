@@ -433,11 +433,11 @@ class Regression(unittest.TestCase):
                         s.close()
             self.assertIn("handshake timeout", (d / "server.log").read_text())
 
-    def test_xray_rotates_ticket_without_interrupting_the_live_stream(self):
+    def exercise_xray_ticket(self, count, *, rotate=False, **limits):
         with service(Echo) as target, tempfile.TemporaryDirectory() as directory:
             d = pathlib.Path(directory)
             node, socks = port(), port()
-            config = self.config(node, allow_private_destinations=True, max_resumes_per_session=16)
+            config = self.config(node, allow_private_destinations=True, **limits)
             config["log_connections"] = True
             client = {
                 "inbounds": [{"listen": "127.0.0.1", "port": socks, "protocol": "socks"}],
@@ -459,17 +459,28 @@ class Regression(unittest.TestCase):
                     wait_port(socks, reference)
                     with socks_connect(socks, target) as live:
                         exchange(live, b"before")
-                        with socks_connect(socks, target) as resumed:
-                            exchange(resumed, b"resume")
-                        # With 16 replay slots the announced lifetime is 2s.
-                        time.sleep(2.2)
-                        with socks_connect(socks, target) as fresh:
-                            exchange(fresh, b"new")
+                        for number in range(1, count + 1):
+                            if rotate and number == 2:
+                                # With 16 replay slots the announced lifetime is 2s.
+                                time.sleep(2.2)
+                            with socks_connect(socks, target) as resumed:
+                                exchange(resumed, number.to_bytes(4, "big"))
+                            if number % 128 == 0:
+                                exchange(live, b"still active")
                         exchange(live, b"after")
             log = (d / "server.log").read_text()
-            self.assertEqual(log.count("handshake=1rtt"), 2)
-            self.assertEqual(log.count("handshake=0rtt"), 1)
             self.assertNotIn("event=0rtt_retry", log)
+            return log
+
+    def test_xray_rotates_ticket_without_interrupting_the_live_stream(self):
+        log = self.exercise_xray_ticket(2, rotate=True, max_resumes_per_session=16)
+        self.assertEqual(log.count("handshake=1rtt"), 2)
+        self.assertEqual(log.count("handshake=0rtt"), 1)
+
+    def test_xray_default_ticket_burst_crosses_1024_without_retry(self):
+        log = self.exercise_xray_ticket(1030)
+        self.assertEqual(log.count("handshake=1rtt"), 1)
+        self.assertEqual(log.count("handshake=0rtt"), 1030)
 
     def denial(self, wrong_user):
         with service(Echo) as target, tempfile.TemporaryDirectory() as directory:
