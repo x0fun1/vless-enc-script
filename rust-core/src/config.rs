@@ -5,8 +5,9 @@ use std::{collections::HashSet, fs, io::Read, net::SocketAddr, path::Path};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_RESUMES: usize = 1024;
+pub const DEFAULT_MUX_STREAMS: usize = 128;
 
 fn read_limited(reader: impl Read) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(Vec::new());
@@ -113,7 +114,7 @@ impl Default for Limits {
             max_sessions: 1024,
             max_resumes_per_session: DEFAULT_RESUMES,
             strict_resume_limit: false,
-            max_mux_streams: 32,
+            max_mux_streams: DEFAULT_MUX_STREAMS,
             handshake_timeout_secs: 15,
             connect_timeout_secs: 10,
             idle_timeout_secs: 900,
@@ -255,6 +256,7 @@ mod tests {
     #[test]
     fn legacy_limits_roundtrip_without_new_fields() {
         let limits: Limits = serde_json::from_str(r#"{"max_resumes_per_session":1024}"#).unwrap();
+        assert_eq!(limits.max_mux_streams, 128);
         assert!(!limits.strict_resume_limit);
         let value = serde_json::to_value(limits).unwrap();
         assert_eq!(value["max_resumes_per_session"], 1024);

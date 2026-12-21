@@ -1,6 +1,6 @@
 # 独立 VLESS Encryption Rust 核心
 
-版本 **0.3.16**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
+版本 **0.3.17**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
 
 本项目尚未经过独立安全审计。普通 Encryption 基线和后续实验功能的验证范围分别记录于 [VALIDATION.md](VALIDATION.md)。Debian 13 上的 v0.3.1 systemd 三节点及 NVIDIA target smoke 已完成；临时节点已删除并恢复原 0.2.0 安装。长时间运行、移动网络、其他公网目标和完整 fingerprint parity 尚未验证；off-host 入站测试未做。
 
@@ -144,7 +144,7 @@ systemctl restart vless-rust@node-<ID>
 
 旧版单节点和所有模板实例统一写入 `vless-rust` 日志命名空间。安装器为此命名空间启用持久存储，并配置 journald 的 `MaxRetentionSec=25h` 与 `MaxFileSec=1h`。项目 timer 每小时轮转并清理超过 25 小时的归档日志，重启后会补跑错过的日历任务。清理服务依赖命名空间 journald，并只对该命名空间的日志目录开放写权限。多留一个小时用于 journal 文件边界，日志至少滚动保留一天，通常约 25–26 小时，不会在某个整点清空当天日志。策略只应用于 vless-rust 节点，不改变主机其他服务的日志设置；空间不足或高日志量触发 journald 空间上限时，实际时长仍可能缩短。
 
-不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.16` release 下载二进制、部署包和 SHA-256 文件。
+不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.17` release 下载二进制、部署包和 SHA-256 文件。
 
 ## 从现有普通节点迁移
 
@@ -176,7 +176,7 @@ sudo systemctl enable --now vless-rust
 | `half_close_timeout_secs` | 30 | 一侧 EOF 后，等待另一侧数据的最长连续空闲时间；仍有数据传输时会延长 |
 | `max_connections` | 1024 | 入站连接及全部出站连接分别的总上限 |
 | `max_handshakes` | 32 | 同时执行握手的上限 |
-| `max_mux_streams` | 32 | 每条 Mux 连接的子流上限 |
+| `max_mux_streams` | 128 | 每条 Mux 连接的子流上限，每条子流还要占用节点的一份出站额度 |
 | `max_sessions` | 1024 | 保存的 0-RTT 会话上限 |
 | `max_resumes_per_session` | 1024 | 单票据恢复预算。默认值允许利用已分配的空位，其他数值严格执行 |
 | `strict_resume_limit` | false | 设为 true 时，1,024 次也作为硬上限。默认不写入配置文件 |
@@ -207,7 +207,9 @@ TCP keepalive 不会重置应用空闲计时，也不能维持已经断开的 TC
 | `first_downlink_ms` | 出站 TCP 建立并配置后到首次读到目标数据，可能包含等待客户端发送数据。HTTPS 通常首先收到 TLS 握手数据，不能据此计算评论 API 的响应时间 |
 | `event=mux_rejected` | `reason=max_mux_streams` 表示单条 Mux 已满，`max_connections` 表示节点出站预算已满 |
 
-上述 TCP 拨号、首次下行和 Mux 拒绝日志从 0.3.16 起提供。Mux 关闭时无需调整子流数。若试用 TCP Mux，注意单条连接内的流会共享传输和丢包等待。回环测试中 Xray v26.11.9 配置 `concurrency=8` 仍能向同一条 Mux 发送第 33 路，默认上限 32 会拒绝该请求。可关闭 Mux，或在核实资源余量后按需调整 `limits.max_mux_streams`，例如 128。复现命令为 `python tools/regression.py Regression.test_ss_to_vless_new_streams_while_first_is_active`。
+上述 TCP 拨号、首次下行和 Mux 拒绝日志从 0.3.16 起提供。0.3.17 将每条 Mux 的默认子流上限提高到 128。使用配套安装器更新时，旧单节点及各模板节点中缺失的 `limits.max_mux_streams` 和原值 32 会自动写成 128，其他有效值保留。即使原来手动填写了 32 也会迁移。直接替换核心不会改写配置文件，显式写入的 32 仍然有效。回环测试覆盖同一条 SS 连接承载 128 路 TCP 请求，以及第 129 路被拒绝后首路仍可收发。复现命令为 `python tools/regression.py Regression.test_ss_to_vless_new_streams_while_first_is_active`。
+
+设置 128 仅提高单条 Mux 的接纳上限，按实际子流创建套接字和缓冲区。每条活动的 TCP 子流有一个 8,184 字节的下行读取缓冲区，128 路合计约 1 MiB，另计任务、排队数据与内核 TCP 缓冲。启用 Mux 需要客户端支持，服务端不能把已建立的独立 TCP 连接合并。将 `max_connections` 调到 1 会限制整个节点的出站能力。
 
 ### 当前源码的连接处理
 

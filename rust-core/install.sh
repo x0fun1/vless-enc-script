@@ -57,7 +57,7 @@ if [[ -z "$BINARY" ]]; then
     cargo build --manifest-path "$ROOT/Cargo.toml" --locked --release
     BINARY="$ROOT/target/release/vless-rust"
 fi
-[[ -x "$BINARY" ]] && core_version=$("$BINARY" version) && [[ "$core_version" == 'vless-rust 0.3.16 reference Xray-core v26.11.9' ]] || { printf 'Expected vless-rust 0.3.16, reference Xray-core v26.11.9.\n' >&2; exit 1; }
+[[ -x "$BINARY" ]] && core_version=$("$BINARY" version) && [[ "$core_version" == 'vless-rust 0.3.17 reference Xray-core v26.11.9' ]] || { printf 'Expected vless-rust 0.3.17, reference Xray-core v26.11.9.\n' >&2; exit 1; }
 if ! getent group vless-rust >/dev/null; then groupadd --system vless-rust; fi
 if ! id vless-rust >/dev/null 2>&1; then useradd --system --gid vless-rust --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin vless-rust; fi
 install -d -m 0750 -o root -g vless-rust /usr/local/etc/vless-rust /usr/local/etc/vless-rust/nodes
@@ -70,14 +70,22 @@ if [[ -n "$CONFIG" ]]; then
     # Even explicit imports must not silently replace a previous node.
     [[ ! -f "$CONF" ]] || cmp -s "$CONFIG" "$CONF" || { printf 'Existing legacy node differs; create a separate node using venc.\n' >&2; exit 1; }
 fi
+NODE_CONFIGS=()
 for config in "$CONF" /usr/local/etc/vless-rust/nodes/node-*/config.json; do
-    if [[ -f "$config" ]] && ! "$BINARY" check --config "$config"; then
+    [[ -f "$config" ]] || continue
+    if [[ -L "$config" || -L "${config%/*}" ]]; then
+        printf 'Refusing to migrate a symlinked node: %s\n' "$config" >&2
+        exit 1
+    fi
+    if ! "$BINARY" check --config "$config"; then
         printf 'Existing node is incompatible with the new core: %s\n' "$config" >&2
         printf 'For retired X25519 authentication, convert with the installed core before updating:\n' >&2
         printf '  %q configure --config %q --host YOUR_SERVER_IP --auth mlkem768 --rekey\n' "$CORE" "$config" >&2
         printf 'Save the new link for clients, restart that node, then retry the update.\n' >&2
         exit 1
     fi
+    # The legacy path is already included in PATHS, even on fresh imports.
+    if [[ "$config" != "$CONF" ]]; then NODE_CONFIGS+=("$config"); fi
 done
 for unit in venc-tcp.service venc-tcp.timer vless-rust.service vless-rust@.service vless-rust-journal-retention.service vless-rust-journal-retention.timer; do
     path=/etc/systemd/system/$unit
@@ -101,8 +109,7 @@ while read -r unit _; do
     esac
 done <<< "$units"
 SNAPSHOT=$(mktemp -d /tmp/vless-rust-rollback.XXXXXX)
-PATHS=("$CORE" "$IPV4_HELPER" "$TCP_HELPER" "$TCP_UNIT" "$TCP_TIMER" "$CONF" "$UNIT" "$TEMPLATE" "$MANAGER" "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER")
-for i in "${!PATHS[@]}"; do [[ ! -f "${PATHS[i]}" ]] || cp -p -- "${PATHS[i]}" "$SNAPSHOT/$i"; done
+PATHS=("$CORE" "$IPV4_HELPER" "$TCP_HELPER" "$TCP_UNIT" "$TCP_TIMER" "$CONF" "$UNIT" "$TEMPLATE" "$MANAGER" "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER" "${NODE_CONFIGS[@]}")
 cleanup() {
     local rc=$? i temporary failed=false
     trap - EXIT
@@ -134,6 +141,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+for i in "${!PATHS[@]}"; do [[ ! -f "${PATHS[i]}" ]] || cp -p -- "${PATHS[i]}" "$SNAPSHOT/$i"; done
 stage_file() {
     local source=$1 destination=$2 mode=$3 group=$4 temporary
     temporary=$(mktemp "${destination}.tmp.XXXXXX")
@@ -155,6 +163,11 @@ stage_file "$ROOT/systemd/journald-vless-rust.conf" "$JOURNAL_CONF" 0644 root
 stage_file "$ROOT/systemd/vless-rust-journal-retention.service" "$RETENTION_SERVICE" 0644 root
 stage_file "$ROOT/systemd/vless-rust-journal-retention.timer" "$RETENTION_TIMER" 0644 root
 if [[ -n "$CONFIG" && ! -f "$CONF" ]]; then stage_file "$CONFIG" "$CONF" 0640 vless-rust; fi
+# Include stopped nodes. Only the services recorded in ACTIVE restart below.
+for config in "$CONF" "${NODE_CONFIGS[@]}"; do
+    [[ -f "$config" ]] || continue
+    "$CORE" migrate-mux --config "$config"
+done
 systemctl daemon-reload
 for unit in "${ACTIVE[@]}"; do systemctl stop "$unit"; done
 systemctl try-restart systemd-journald@vless-rust.service

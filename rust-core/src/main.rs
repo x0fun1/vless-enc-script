@@ -144,7 +144,7 @@ fn write_new_config(path: &Path, config: &Config) -> Result<()> {
     Ok(())
 }
 
-fn replace_config(path: &Path, config: &Config) -> Result<()> {
+fn replace_config(path: &Path, config: &impl serde::Serialize) -> Result<()> {
     let metadata = fs::symlink_metadata(path).context("inspect configuration")?;
     ensure!(
         metadata.file_type().is_file(),
@@ -163,6 +163,10 @@ fn replace_config(path: &Path, config: &Config) -> Result<()> {
         .context("create replacement configuration")?;
     let result = (|| -> Result<()> {
         let bytes = Zeroizing::new(serde_json::to_vec_pretty(config)?);
+        ensure!(
+            bytes.len() < config::MAX_CONFIG_BYTES as usize,
+            "replacement configuration exceeds 1 MiB"
+        );
         file.write_all(&bytes)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
@@ -195,6 +199,29 @@ fn replace_config(path: &Path, config: &Config) -> Result<()> {
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+// Only the installer migrates the old default. Ordinary reads, including
+// check and link, must never rewrite the file or override a configured limit.
+fn migrate_mux_default(path: &Path) -> Result<()> {
+    let bytes = config::read_file(path)?;
+    let config: Config = serde_json::from_slice(&bytes)?;
+    config.validate()?;
+    // Preserve omitted fields and custom settings instead of materializing
+    // every default when the input is a minimal configuration.
+    let mut document: serde_json::Value = serde_json::from_slice(&bytes)?;
+    if let Some(previous) = document.pointer("/limits/max_mux_streams")
+        && previous.as_u64() != Some(32)
+    {
+        return Ok(());
+    }
+    document["limits"]["max_mux_streams"] = config::DEFAULT_MUX_STREAMS.into();
+    replace_config(path, &document)?;
+    println!(
+        "Migrated Mux stream limit to {}",
+        config::DEFAULT_MUX_STREAMS
+    );
+    Ok(())
 }
 
 fn import_xray_config(
@@ -727,9 +754,10 @@ fn main() -> Result<()> {
         }
         let value = args.get(i + 1).context("missing option value")?;
         match (command, option) {
-            ("run" | "check" | "init" | "configure" | "link", "--config" | "-config") => {
-                path = Some(value)
-            }
+            (
+                "run" | "check" | "init" | "configure" | "link" | "migrate-mux",
+                "--config" | "-config",
+            ) => path = Some(value),
             ("init" | "configure" | "link", "--host") => host = Some(value),
             ("init" | "configure", "--listen-host") => {
                 listen_host = Some(
@@ -768,6 +796,7 @@ fn main() -> Result<()> {
         i += 2;
     }
     match command {
+        "migrate-mux" => migrate_mux_default(Path::new(path.context("--config required")?))?,
         "keygen" => {
             let (decryption, encryption) = keypair(mode.unwrap_or("native"))?;
             println!(

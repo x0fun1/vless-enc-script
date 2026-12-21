@@ -96,6 +96,7 @@ jobs:
           python3 rust-core/tools/regression.py
           Regression.test_atomic_reconfiguration_preserves_credentials_for_concurrent_readers
           Regression.test_configure_preserves_service_group_read_access
+          Regression.test_mux_default_migration_preserves_links_and_custom_limits
           Regression.test_oversized_configuration_and_import_are_rejected
           Regression.test_reality_fallback_cannot_connect_to_private_target_by_default
           Regression.test_reality_unauthenticated_bytes_are_relayed_to_target
@@ -164,13 +165,13 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "vless-rust $PACKAGE_VERSION" \
-            --notes "缩短 TCP 备用地址等待，增加链式代理诊断
+            --notes "每条 Mux 连接的默认并发子流上限从 32 提高到 128
 
-          - 普通 TCP 和 Mux TCP 访问只有同族多个可用 IP 的域名时，首选 IP 等待 250 毫秒仍未连上就尝试备用 IP。此前默认最长等待 2 秒。首选立即失败时提前切换，单 IP 和双栈策略保持不变。
-          - 开启 log_connections 后可查看 DNS、出站拨号、首次下行耗时，以及 Mux 子流被拒绝的原因。详细日志包含访问目标，建议排查后关闭。
-          - 增加 SS → VLESS + ENC 链式回归，覆盖长连接存续期间新建多路请求。保留原有 Mux 上限和 UDP 策略。
+          - 使用配套安装器升级时，旧单节点及多节点配置中未设置的上限和原值 32 自动改为 128，包括已停止的节点。其他有效值保留。
+          - 沿用原客户端链接。请在客户端开启 Mux，实际复用路数由客户端和流量决定。服务端总连接数限制不变。
+          - 新增 SS → VLESS + ENC 回环测试，验证同一条连接承载 128 路 TCP 子流，第 129 路被拒绝后首路仍可收发。
 
-          从 0.3.15 升级可沿用原配置和客户端链接。运行 sudo venc，依次选择 3 → 1，确认版本后输入 1。升级会重启运行中的节点，已有连接会短暂中断。
+          运行 sudo venc，依次选择 3 → 1，确认版本后输入 1。升级只重启运行中的节点，已有连接会短暂中断。
 
           Source commit: $GITHUB_SHA" \
             --latest

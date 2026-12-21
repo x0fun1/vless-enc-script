@@ -166,6 +166,48 @@ class Regression(unittest.TestCase):
             rebuilt = subprocess.check_output([str(RUST), "link", "--config", str(path), "--host", "example.com"], text=True, creationflags=CREATE_FLAGS).strip()
             self.assertEqual(created, rebuilt)
             self.assertTrue(created.startswith(f"vless://{uid}@"))
+            self.assertEqual(json.loads(path.read_bytes())["limits"]["max_mux_streams"], 128)
+
+    def test_mux_default_migration_preserves_links_and_custom_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "config.json"
+            def run(command, *args):
+                return subprocess.check_output([RUST, command, "--config", path, *args],
+                                               creationflags=CREATE_FLAGS)
+
+            host = ("--host", "example.com")
+            link = run("init", *host, "--reality", "--vision", "--mldsa65")
+            original = json.loads(path.read_bytes())
+            for previous in [None, {}, {"max_mux_streams": 32, "max_connections": 512},
+                             {"max_mux_streams": 64}, {"max_mux_streams": 128}, {"max_mux_streams": 256}]:
+                with self.subTest(previous=previous):
+                    value = original.copy()
+                    if previous is None:
+                        del value["limits"]
+                    else:
+                        value["limits"] = previous.copy()
+                    before = json.dumps(value).encode()
+                    path.write_bytes(before)
+                    run("check")
+                    self.assertEqual(run("link", *host), link)
+                    self.assertEqual(path.read_bytes(), before)
+                    run("migrate-mux")
+                    if (previous or {}).get("max_mux_streams", 32) == 32:
+                        value.setdefault("limits", {})["max_mux_streams"] = 128
+                    else:
+                        self.assertEqual(path.read_bytes(), before)
+                    self.assertEqual(json.loads(path.read_bytes()), value)
+                    self.assertEqual(run("link", *host), link)
+                    after = path.read_bytes()
+                    run("migrate-mux")
+                    self.assertEqual(path.read_bytes(), after)
+            original["limits"]["max_mux_streams"] = 0
+            invalid = json.dumps(original).encode()
+            path.write_bytes(invalid)
+            result = subprocess.run([RUST, "migrate-mux", "--config", path], capture_output=True,
+                                    creationflags=CREATE_FLAGS)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(path.read_bytes(), invalid)
 
     def test_reality_link_roundtrips_and_reconfiguration_preserves_keys(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -436,13 +478,15 @@ class Regression(unittest.TestCase):
     def test_ss_to_vless_new_streams_while_first_is_active(self):
         # Hold streams open. Sequential downloads alone never exercise the Mux limit.
         host = "127.0.0.1"
-        for mux, limit, logging in [(False, 32, True), (True, 32, True), (True, 128, True),
+        for mux, limit, logging in [(False, 32, True), (True, 32, True), (True, None, True),
                                     (False, 32, False)]:
             with self.subTest(mux=mux, limit=limit, logging=logging), service(Echo) as target, \
                     tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
                 d = pathlib.Path(directory)
                 node, ss, socks = port(), port(), port()
-                config = self.config(node, allow_private_destinations=True, max_mux_streams=limit)
+                config = self.config(node, allow_private_destinations=True)
+                if limit is not None:
+                    config["limits"]["max_mux_streams"] = limit
                 config["log_connections"] = logging
                 auth = {"method": "aes-128-gcm", "password": uuid.uuid4().hex}
                 relay = {
@@ -458,7 +502,8 @@ class Regression(unittest.TestCase):
                         "settings": {"address": host, "port": node, "id": config["users"][0],
                                      "encryption": self.keys["encryption"]},
                         "streamSettings": {"sockopt": {"dialerProxy": "relay"}},
-                        "mux": {"enabled": mux, "concurrency": 8 if mux else -1},
+                        # Keep the 129th request on the same Mux to test the server boundary.
+                        "mux": {"enabled": mux, "concurrency": 256 if mux else -1},
                     }, {"tag": "relay", "protocol": "shadowsocks",
                         "settings": {"address": host, "port": ss, **auth}}],
                 }
@@ -470,7 +515,7 @@ class Regression(unittest.TestCase):
                     proc = stack.enter_context(process(binary, path, d / (name + ".log")))
                     wait_port(listen, proc)
 
-                count = min(40, limit) if mux else 40
+                count = (limit or 128) if mux else 40
                 live = []
                 for i in range(count):
                     stream = stack.enter_context(socks_connect(socks, target, domain=i == 0))
@@ -478,7 +523,7 @@ class Regression(unittest.TestCase):
                     data = i.to_bytes(4, "big") * 128
                     stream.sendall(data)
                     self.assertEqual(exact(stream, len(data)), data)
-                if count < 40:
+                if mux:
                     with socks_connect(socks, target) as extra:
                         extra.settimeout(3)
                         extra.sendall(b"over limit")
@@ -490,8 +535,9 @@ class Regression(unittest.TestCase):
                 self.assertEqual(log.count("request_ready_us="), (1 if mux else count) if logging else 0)
                 for field in ("dns_ms=", "tcp_dials=", "connect_ms=", "connected=true", "first_downlink_ms="):
                     self.assertEqual(log.count(field), count if logging else 0, field)
-                self.assertEqual(log.count("event=mux_rejected reason=max_mux_streams"), int(count < 40))
-                self.assertIn(f"accepted tcp:{host}:{node}", (d / "relay.log").read_text(errors="replace"))
+                self.assertEqual(log.count("event=mux_rejected reason=max_mux_streams"), int(mux))
+                relay_log = (d / "relay.log").read_text(errors="replace")
+                self.assertEqual(relay_log.count(f"accepted tcp:{host}:{node}"), 1 if mux else count)
 
     def exercise_xray_ticket(self, count, *, rotate=False, **limits):
         with service(Echo) as target, tempfile.TemporaryDirectory() as directory:
