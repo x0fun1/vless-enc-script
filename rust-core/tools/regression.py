@@ -433,6 +433,66 @@ class Regression(unittest.TestCase):
                         s.close()
             self.assertIn("handshake timeout", (d / "server.log").read_text())
 
+    def test_ss_to_vless_new_streams_while_first_is_active(self):
+        # Hold streams open. Sequential downloads alone never exercise the Mux limit.
+        host = "127.0.0.1"
+        for mux, limit, logging in [(False, 32, True), (True, 32, True), (True, 128, True),
+                                    (False, 32, False)]:
+            with self.subTest(mux=mux, limit=limit, logging=logging), service(Echo) as target, \
+                    tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+                d = pathlib.Path(directory)
+                node, ss, socks = port(), port(), port()
+                config = self.config(node, allow_private_destinations=True, max_mux_streams=limit)
+                config["log_connections"] = logging
+                auth = {"method": "aes-128-gcm", "password": uuid.uuid4().hex}
+                relay = {
+                    "log": {"loglevel": "info"},
+                    "inbounds": [{"listen": host, "port": ss, "protocol": "shadowsocks", "settings": auth}],
+                    "outbounds": [{"protocol": "freedom", "settings": {
+                        "finalRules": [{"action": "allow", "ip": ["127.0.0.0/8"]}]}}],
+                }
+                client = {
+                    "inbounds": [{"listen": host, "port": socks, "protocol": "socks"}],
+                    "outbounds": [{
+                        "protocol": "vless",
+                        "settings": {"address": host, "port": node, "id": config["users"][0],
+                                     "encryption": self.keys["encryption"]},
+                        "streamSettings": {"sockopt": {"dialerProxy": "relay"}},
+                        "mux": {"enabled": mux, "concurrency": 8 if mux else -1},
+                    }, {"tag": "relay", "protocol": "shadowsocks",
+                        "settings": {"address": host, "port": ss, **auth}}],
+                }
+                for name, binary, value, listen in [("server", RUST, config, node),
+                                                    ("relay", XRAY, relay, ss),
+                                                    ("client", XRAY, client, socks)]:
+                    path = d / (name + ".json")
+                    path.write_text(json.dumps(value))
+                    proc = stack.enter_context(process(binary, path, d / (name + ".log")))
+                    wait_port(listen, proc)
+
+                count = min(40, limit) if mux else 40
+                live = []
+                for i in range(count):
+                    stream = stack.enter_context(socks_connect(socks, target, domain=i == 0))
+                    live.append(stream)
+                    data = i.to_bytes(4, "big") * 128
+                    stream.sendall(data)
+                    self.assertEqual(exact(stream, len(data)), data)
+                if count < 40:
+                    with socks_connect(socks, target) as extra:
+                        extra.settimeout(3)
+                        extra.sendall(b"over limit")
+                        with contextlib.suppress(ConnectionResetError):
+                            self.assertEqual(extra.recv(1), b"")
+                live[0].sendall(b"still active")
+                self.assertEqual(exact(live[0], 12), b"still active")
+                log = (d / "server.log").read_text(encoding="utf-8")
+                self.assertEqual(log.count("request_ready_us="), (1 if mux else count) if logging else 0)
+                for field in ("dns_ms=", "tcp_dials=", "connect_ms=", "connected=true", "first_downlink_ms="):
+                    self.assertEqual(log.count(field), count if logging else 0, field)
+                self.assertEqual(log.count("event=mux_rejected reason=max_mux_streams"), int(count < 40))
+                self.assertIn(f"accepted tcp:{host}:{node}", (d / "relay.log").read_text(errors="replace"))
+
     def exercise_xray_ticket(self, count, *, rotate=False, **limits):
         with service(Echo) as target, tempfile.TemporaryDirectory() as directory:
             d = pathlib.Path(directory)
@@ -468,7 +528,7 @@ class Regression(unittest.TestCase):
                             if number % 128 == 0:
                                 exchange(live, b"still active")
                         exchange(live, b"after")
-            log = (d / "server.log").read_text()
+            log = (d / "server.log").read_text(encoding="utf-8")
             self.assertNotIn("event=0rtt_retry", log)
             return log
 

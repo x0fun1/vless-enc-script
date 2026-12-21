@@ -134,9 +134,11 @@ async fn tcp_stream(
     output: mpsc::Sender<Zeroizing<Vec<u8>>>,
     limits: Limits,
     activity: Arc<Activity>,
+    log_connection: Option<u64>,
 ) -> Result<()> {
-    let mut socket = forward::connect_tcp(target, &limits).await?;
+    let mut socket = forward::connect_tcp(target, &limits, log_connection, Some(id)).await?;
     let downlink_activity = Activity::new();
+    let mut first_reply = log_connection.map(|id| (id, tokio::time::Instant::now()));
     let (mut read, mut write) = socket.split();
     let up = async {
         while let Some(data) = incoming.recv().await {
@@ -162,6 +164,12 @@ async fn tcp_stream(
                 .context("read response data from destination")?;
             if n == 0 {
                 return Ok::<_, anyhow::Error>(());
+            }
+            if let Some((connection, start)) = first_reply.take() {
+                eprintln!(
+                    "connection={connection} mux_stream={id} first_downlink_ms={}",
+                    start.elapsed().as_millis()
+                );
             }
             output
                 .send(Zeroizing::new(response(id, &buffer[..n], None)))
@@ -280,6 +288,7 @@ pub async fn serve(
     mut writer: Writer,
     limits: &Limits,
     budget: Arc<Semaphore>,
+    log_connection: Option<u64>,
 ) -> Result<()> {
     let activity = Arc::new(forward::start_forwarding(&mut writer, limits).await?);
     let (out, mut outgoing) = mpsc::channel::<Zeroizing<Vec<u8>>>(2);
@@ -328,6 +337,17 @@ pub async fn serve(
                         None
                     };
                     if permit.is_none() {
+                        if let Some(connection) = log_connection {
+                            let reason = if streams.len() >= limits.max_mux_streams {
+                                "max_mux_streams"
+                            } else {
+                                "max_connections"
+                            };
+                            eprintln!(
+                                "connection={connection} mux_stream={} event=mux_rejected reason={reason}",
+                                f.id
+                            );
+                        }
                         out.send(Zeroizing::new(end(f.id, true))).await?;
                         continue;
                     }
@@ -354,7 +374,7 @@ pub async fn serve(
                     let task = tasks.spawn(async move {
                         let _permit = permit;
                         let result = if network == Some(1) {
-                            tcp_stream(id, &target, receiver, output.clone(), settings, activity).await
+                            tcp_stream(id, &target, receiver, output.clone(), settings, activity, log_connection).await
                         } else {
                             udp_stream(id, &target, receiver, output.clone(), settings, activity).await
                         };
@@ -517,6 +537,7 @@ mod tests {
                 ..Limits::default()
             },
             Arc::new(Activity::new()),
+            None,
         );
         let receiving = async {
             let mut response = Vec::new();

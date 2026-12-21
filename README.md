@@ -2,7 +2,7 @@
 
 独立 Rust 实现的 VLESS Encryption 核心，协议参照 Xray-core `v26.11.9`。支持 TCP、UDP、Mux、XUDP；另提供**实验性的 XTLS Vision（直连 TCP）**和 **REALITY + VLESS Encryption**，REALITY 可选 ML-DSA-65 证书证明。不启动或嵌入 Go Xray。客户端必须支持 VLESS Encryption 的 `encryption` 参数。
 
-当前版本为 **0.3.15**。默认配置下，单张 0-RTT 票据恢复 1,024 次后可继续使用已分配的防重放表空位，最多累计 1,792 次。票据有效期和客户端链接保持不变。升级会重启运行中的节点，建议避开长时间传输。详见[突发连接与严格模式](rust-core/README.md#0315-的-0-rtt-突发连接)。
+当前版本为 **0.3.16**。当 TCP 目标只有同一地址族的多个可用 IP 时，首选 IP 等待 250 毫秒仍未连上就尝试备用 IP。新增可选的 TCP 分阶段耗时和 Mux 拒绝日志，详见[链式代理排查](rust-core/README.md#排查链式代理中视频流畅评论和图片加载慢)。从 0.3.15 升级可沿用原配置和客户端链接。升级会重启运行中的节点，建议避开长时间传输。
 
 0.3.11 降低了 TCP、UDP 和 Mux 的内存开销，缩短了 REALITY 重复连接的等待时间。0.3.12 改为全数字菜单，增加可选的整机 TCP 调优和出口整形。性能对照、客户端互通范围及限制见[服务端优化验证](docs/SERVER_PERFORMANCE.md)。
 
@@ -21,7 +21,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 脚本下载对应架构的预编译核心和同版本部署包，校验 SHA-256，安装核心、服务模板、`venc` 和 IPv4 设置脚本，随后进入菜单。**安装本身不生成节点、UUID、密钥或客户端链接，也不会覆盖已有节点。** 服务器不需要 Rust/Cargo，不进行编译。
 
 ```text
-VLESS+ENC 多节点管理 v0.3.15
+VLESS+ENC 多节点管理 v0.3.16
 1. 节点管理
 2. 服务与日志
 3. 系统维护
@@ -147,4 +147,4 @@ python3 tools/interop.py --rust target/release/vless-rust --reality --vision --m
 python3 tools/regression.py
 ```
 
-互通测试使用固定的 Xray-core v26.11.9。Windows localhost 和 Debian 13 / `www.nvidia.com` 的结果不代表其他公网目标兼容或完整 fingerprint parity。2026-11-24 的 Debian 13 / systemd 实机记录对应 v0.3.1，尚未在 v0.3.15 上复测实机升级。核心尚未经过独立安全审计；实际验证记录见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)，审计缺口和报告流程见 [SECURITY.md](SECURITY.md)。仓库地图、Windows 前置条件和不可覆盖的版本发布流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+互通测试使用固定的 Xray-core v26.11.9。Windows localhost 和 Debian 13 / `www.nvidia.com` 的结果不代表其他公网目标兼容或完整 fingerprint parity。2026-11-24 的 Debian 13 / systemd 实机记录对应 v0.3.1，尚未在 v0.3.16 上复测实机升级。核心尚未经过独立安全审计；实际验证记录见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)，审计缺口和报告流程见 [SECURITY.md](SECURITY.md)。仓库地图、Windows 前置条件和不可覆盖的版本发布流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。

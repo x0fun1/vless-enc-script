@@ -493,8 +493,9 @@ impl Node {
             if config.log_connections {
                 eprintln!("connection={id} peer={peer} handshake={} cipher={:?} request_ready_us={}", if resumed { "0rtt" } else { "1rtt" }, reader.algorithm(), started.elapsed().as_micros());
             }
+            let log_connection = config.log_connections.then_some(id);
             let result = if req.command == 3 {
-                mux::serve(reader, writer, limits, self.outbounds.clone())
+                mux::serve(reader, writer, limits, self.outbounds.clone(), log_connection)
                     .await
                     .context("common/mux: failed to handle mux client connection")
             } else {
@@ -503,7 +504,7 @@ impl Node {
                 let _outbound = self.outbounds.try_acquire()
                     .context("proxy/vless/inbound: outbound connection limit")?;
                 if req.command == 1 {
-                    forward::tcp(reader, writer, target, limits).await
+                    forward::tcp(reader, writer, target, limits, log_connection).await
                 } else {
                     forward::udp(reader, writer, target, limits).await
                 }

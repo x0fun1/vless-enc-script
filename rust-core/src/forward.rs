@@ -253,15 +253,20 @@ pub async fn resolve<'a>(target: &'a Target, limits: &Limits) -> Result<Cow<'a, 
     .with_context(|| format!("failed to get IP address for domain {host}"))?;
     let mut addresses = addresses.take(64).peekable();
     ensure!(addresses.peek().is_some(), "DNS returned no addresses");
-    let mut addresses: Vec<_> = addresses
-        .filter(|a| limits.allow_private_destinations || !crate::destination::private_ip(a.ip()))
-        .collect();
-    addresses.dedup();
+    // Non-adjacent duplicates must not occupy both concurrent dial slots.
+    let mut unique = Vec::new();
+    for address in addresses {
+        if (limits.allow_private_destinations || !crate::destination::private_ip(address.ip()))
+            && !unique.contains(&address)
+        {
+            unique.push(address);
+        }
+    }
     ensure!(
-        !addresses.is_empty(),
+        !unique.is_empty(),
         "private destination blocked (all DNS results)"
     );
-    Ok(Cow::Owned(addresses))
+    Ok(Cow::Owned(unique))
 }
 
 async fn staggered_connect<T>(
@@ -315,8 +320,12 @@ where
     dial().await
 }
 
-// The caller enforces one deadline across all attempts. Keep dialing serial
-// within a family, but leave room for another IP when a SYN gets no reply.
+fn candidate_budget(remaining: Duration) -> Duration {
+    (remaining / 2).min(Duration::from_secs(2))
+}
+
+// The caller enforces one deadline across all attempts. Leave room for
+// another IP in this sequence when a SYN gets no reply.
 pub(crate) async fn connect_candidates<T, F: Future<Output = io::Result<T>>>(
     addresses: impl Iterator<Item = SocketAddr>,
     deadline: Instant,
@@ -331,42 +340,85 @@ pub(crate) async fn connect_candidates<T, F: Future<Output = io::Result<T>>>(
         if addresses.peek().is_none() {
             return connect(address).await;
         }
-        let slice = (remaining / 2).min(Duration::from_secs(2));
-        if let Ok(Ok(socket)) = timeout(slice, connect(address)).await {
+        if let Ok(Ok(socket)) = timeout(candidate_budget(remaining), connect(address)).await {
             return Ok(socket);
         }
     }
     Err(io::ErrorKind::TimedOut.into())
 }
 
-pub async fn connect_tcp(target: &Target, limits: &Limits) -> Result<TcpStream> {
-    let addresses = resolve(target, limits)
-        .await
-        .with_context(|| format!("proxy/freedom: failed to open connection to tcp:{target}"))?;
-    // Iterate the validated addresses in resolver order without copying
-    // or allocating a second list on each dial and retry.
-    let addresses = addresses.as_ref();
-    let ipv4 = addresses[0].is_ipv4();
-    let dual_stack = addresses.iter().any(|a| a.is_ipv4() != ipv4);
-    let deadline = Instant::now() + Duration::from_secs(limits.connect_timeout_secs);
+async fn dial_tcp<T, F: Future<Output = io::Result<T>>>(
+    addresses: &[SocketAddr],
+    deadline: Instant,
+    connect: impl Fn(SocketAddr) -> F,
+) -> io::Result<T> {
+    let Some((&first, rest)) = addresses.split_first() else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    if rest.is_empty() {
+        return connect(first).await;
+    }
+    let ipv4 = first.is_ipv4();
+    if rest.iter().all(|a| a.is_ipv4() == ipv4) {
+        // Use the otherwise idle second slot for the next CDN address.
+        // Keep the original SYN alive for its normal retransmission window.
+        let budget = candidate_budget(deadline.saturating_duration_since(Instant::now()));
+        return staggered_connect(
+            async { timeout(budget, connect(first)).await? },
+            connect_candidates(rest.iter().copied(), deadline, &connect),
+        )
+        .await;
+    }
     let family = |v4| {
         connect_candidates(
             addresses.iter().copied().filter(move |a| a.is_ipv4() == v4),
             deadline,
-            TcpStream::connect,
+            &connect,
         )
     };
-    let dial = || async {
-        if dual_stack {
-            staggered_connect(family(ipv4), family(!ipv4)).await
-        } else {
-            family(ipv4).await
-        }
+    staggered_connect(family(ipv4), family(!ipv4)).await
+}
+
+pub async fn connect_tcp(
+    target: &Target,
+    limits: &Limits,
+    log_connection: Option<u64>,
+    mux_stream: Option<u16>,
+) -> Result<TcpStream> {
+    let started = Instant::now();
+    let addresses = resolve(target, limits)
+        .await
+        .with_context(|| format!("proxy/freedom: failed to open connection to tcp:{target}"))?;
+    let resolved = Instant::now();
+    let deadline = resolved + Duration::from_secs(limits.connect_timeout_secs);
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let dial = || {
+        dial_tcp(&addresses, deadline, |address| {
+            if log_connection.is_some() {
+                attempts.fetch_add(1, Ordering::Relaxed);
+            }
+            TcpStream::connect(address)
+        })
     };
-    let socket = timeout_at(deadline, retry_tcp_connect(dial))
+    let result = timeout_at(deadline, retry_tcp_connect(dial))
         .await
         .context("TCP connect timeout")
-        .and_then(|result| result.context("TCP connect failed"))
+        .and_then(|result| result.context("TCP connect failed"));
+    if let Some(id) = log_connection {
+        let stream = mux_stream
+            .map(|s| format!(" mux_stream={s}"))
+            .unwrap_or_default();
+        eprintln!(
+            "connection={id}{stream} destination={} dns_ms={} candidates={} tcp_dials={} connect_ms={} connected={}",
+            target.to_string().escape_debug(),
+            (resolved - started).as_millis(),
+            addresses.len(),
+            attempts.into_inner(),
+            resolved.elapsed().as_millis(),
+            result.is_ok()
+        );
+    }
+    let socket = result
         .with_context(|| format!("proxy/freedom: failed to open connection to tcp:{target}"))?;
     configure_tcp(&socket, limits).context("configure destination TCP")?;
     Ok(socket)
@@ -439,8 +491,10 @@ pub async fn tcp(
     mut writer: Writer,
     target: Target,
     limits: &Limits,
+    log_connection: Option<u64>,
 ) -> Result<()> {
-    let mut socket = connect_tcp(&target, limits).await?;
+    let mut socket = connect_tcp(&target, limits, log_connection, None).await?;
+    let mut first_reply = log_connection.map(|id| (id, Instant::now()));
     let activity = start_forwarding(&mut writer, limits).await?;
     let (mut read, mut write) = socket.split();
     let up = async {
@@ -478,6 +532,12 @@ pub async fn tcp(
                 if n == 0 {
                     writer.shutdown().await.context("half-close client write")?;
                     return Ok(());
+                }
+                if let Some((id, start)) = first_reply.take() {
+                    eprintln!(
+                        "connection={id} first_downlink_ms={}",
+                        start.elapsed().as_millis()
+                    );
                 }
                 writer
                     .write_all(&buffer[..n])
@@ -787,6 +847,65 @@ mod tests {
                 assert!(result.is_err());
                 assert_eq!(start.elapsed(), Duration::from_secs(1));
             });
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_starts_a_distinct_backup_after_250ms() {
+        let a = SocketAddr::from(([192, 0, 2, 1], 443));
+        let b = SocketAddr::from(([192, 0, 2, 2], 443));
+        let c = SocketAddr::from(([192, 0, 2, 3], 443));
+        let v6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let v6b: SocketAddr = "[2001:db8::2]:443".parse().unwrap();
+        for (addresses, backup) in [(&[a, b, c], b), (&[a, b, v6], v6), (&[v6, v6b, a], a)] {
+            let start = Instant::now();
+            let result = dial_tcp(
+                addresses,
+                start + Duration::from_secs(10),
+                |addr| async move {
+                    if addr == addresses[0] {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(addr)
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(result, backup);
+            assert_eq!(start.elapsed(), Duration::from_millis(250));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn single_family_dial_keeps_slow_success_and_skips_delay_on_error() {
+        let a = SocketAddr::from(([192, 0, 2, 1], 443));
+        let b = SocketAddr::from(([192, 0, 2, 2], 443));
+        let c = SocketAddr::from(([192, 0, 2, 3], 443));
+        for (delay, expected) in [(0, b), (30, a), (400, a)] {
+            let seen = RefCell::new(Vec::new());
+            let start = Instant::now();
+            let result = dial_tcp(&[a, b, c], start + Duration::from_secs(10), |addr| {
+                seen.borrow_mut().push(addr);
+                async move {
+                    if addr == a {
+                        if delay == 0 {
+                            return Err(io::ErrorKind::ConnectionRefused.into());
+                        }
+                        sleep(Duration::from_millis(delay)).await;
+                    } else if delay > 0 {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(addr)
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(result, expected);
+            assert_eq!(start.elapsed(), Duration::from_millis(delay));
+            assert_eq!(
+                seen.into_inner(),
+                if delay == 30 { vec![a] } else { vec![a, b] }
+            );
         }
     }
 

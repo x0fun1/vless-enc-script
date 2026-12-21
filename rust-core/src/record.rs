@@ -499,6 +499,7 @@ mod tests {
                     server_writer,
                     &limits,
                     Arc::new(tokio::sync::Semaphore::new(2)),
+                    None,
                 );
                 let client = async {
                     client_writer.write_all(&first).await.unwrap();
@@ -1037,7 +1038,8 @@ mod tests {
             ..Limits::default()
         };
         let budget = Arc::new(tokio::sync::Semaphore::new(1));
-        let forwarding = crate::mux::serve(server_reader, server_writer, &limits, budget.clone());
+        let forwarding =
+            crate::mux::serve(server_reader, server_writer, &limits, budget.clone(), None);
         let client = async {
             client_writer.write_all(&frame).await.unwrap();
             client_writer.shutdown().await.unwrap();
@@ -1096,6 +1098,7 @@ mod tests {
             server_writer,
             Target::Address(address),
             &limits,
+            None,
         );
         let client = async {
             client_writer.write_all(b"upload").await.unwrap();

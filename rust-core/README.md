@@ -1,6 +1,6 @@
 # 独立 VLESS Encryption Rust 核心
 
-版本 **0.3.15**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
+版本 **0.3.16**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
 
 本项目尚未经过独立安全审计。普通 Encryption 基线和后续实验功能的验证范围分别记录于 [VALIDATION.md](VALIDATION.md)。Debian 13 上的 v0.3.1 systemd 三节点及 NVIDIA target smoke 已完成；临时节点已删除并恢复原 0.2.0 安装。长时间运行、移动网络、其他公网目标和完整 fingerprint parity 尚未验证；off-host 入站测试未做。
 
@@ -144,7 +144,7 @@ systemctl restart vless-rust@node-<ID>
 
 旧版单节点和所有模板实例统一写入 `vless-rust` 日志命名空间。安装器为此命名空间启用持久存储，并配置 journald 的 `MaxRetentionSec=25h` 与 `MaxFileSec=1h`。项目 timer 每小时轮转并清理超过 25 小时的归档日志，重启后会补跑错过的日历任务。清理服务依赖命名空间 journald，并只对该命名空间的日志目录开放写权限。多留一个小时用于 journal 文件边界，日志至少滚动保留一天，通常约 25–26 小时，不会在某个整点清空当天日志。策略只应用于 vless-rust 节点，不改变主机其他服务的日志设置；空间不足或高日志量触发 journald 空间上限时，实际时长仍可能缩短。
 
-不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.15` release 下载二进制、部署包和 SHA-256 文件。
+不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.16` release 下载二进制、部署包和 SHA-256 文件。
 
 ## 从现有普通节点迁移
 
@@ -184,9 +184,34 @@ sudo systemctl enable --now vless-rust
 
 TCP keepalive 不会重置应用空闲计时，也不能维持已经断开的 TCP 会话。需要超过 15 分钟无数据仍保持的应用可增大 `idle_timeout_secs`；增大会让空闲连接占用资源更久。UDP 没有 TCP keepalive。
 
-### 0.3.14 的连接处理
+### 排查链式代理中视频流畅、评论和图片加载慢
 
-- 普通 TCP 和 Mux TCP 在同一地址族内按 DNS 顺序逐个拨号。有后备地址时，每次最多等 2 秒或剩余时间的一半，取较小值。最后一个地址可用完余下时间。IPv4 和 IPv6 之间仍保留 250 毫秒的错峰启动。REALITY 目标通过全部地址策略检查后也采用串行切换，保留原来的 8 秒拨号总时限。
+已缓冲的视频可以继续使用原有连接。打开评论、个人主页、商品列表、地图瓦片或聊天缩略图时，如果需要访问新域名或建立新连接，用户还要等代理建连、落地解析、出站 TCP、目标 TLS 和应用响应。有依赖关系的请求会逐次累加等待。单次测速不能判断耗时在哪一步。
+
+1. 固定设备、网络和资源，对比 SS → VLESS + ENC、单独 VLESS + ENC、单独 SS。最后一种会改变出口和 CDN 调度。比较首次打开和复用连接，再比较空闲和后台下载时的表现。对公开 HTTPS 静态文件可执行下面的命令，将端口和两处 URL 替换为实际值。每次传输独立计时，单位为秒，第二次 `new=0` 表示没有新建连接。错误页面的耗时只说明到达该响应的时间。
+
+   ```bash
+   curl --proxy socks5h://127.0.0.1:10808 -sS --max-time 15 \
+     -w 'status=%{http_code} new=%{num_connects} tls=%{time_appconnect} first=%{time_starttransfer} bytes=%{size_download}\n' \
+     -o /dev/null https://example.com/ -o /dev/null https://example.com/
+   ```
+
+2. 核对实际生效的代理入口、分流及 UDP/443 规则。仅在客户端能接管 UDP 时，对比 UDP/443 经同一代理转发与明确拒绝。静默丢包可能使应用等到 QUIC 超时才尝试 TCP，见 [RFC 9114 §3.1](https://www.rfc-editor.org/rfc/rfc9114.html#section-3.1)。保留 TCP/443。上面的 curl 测试只覆盖 TCP。
+3. 如需定位落地耗时，可在维护窗口短时设置节点顶层 `log_connections` 为 `true`，校验配置并重启该节点后复现。重启会影响现有连接，日志会记录来源和访问目标，诊断后恢复原值。通过 `sudo journalctl --namespace=vless-rust -u 'vless-rust@node-<ID>' --since '5 min ago' --no-pager` 查看，按 `connection` 和可选的 `mux_stream` 关联。
+
+| 日志字段 | 计时范围或含义 |
+| --- | --- |
+| `request_ready_us` | 落地接受连接到请求头校验完成。每条 Mux 主连接只有一次，不含到达落地前的等待 |
+| `dns_ms`、`candidates` | TCP 目标解析及策略检查耗时、可用地址数。传入 IP 时无需 DNS。解析失败看错误链 |
+| `tcp_dials`、`connect_ms`、`connected` | 出站 TCP 拨号次数、含错峰和重试的总耗时、是否成功。多次拨号也可能是多地址竞争 |
+| `first_downlink_ms` | 出站 TCP 建立并配置后到首次读到目标数据，可能包含等待客户端发送数据。HTTPS 通常首先收到 TLS 握手数据，不能据此计算评论 API 的响应时间 |
+| `event=mux_rejected` | `reason=max_mux_streams` 表示单条 Mux 已满，`max_connections` 表示节点出站预算已满 |
+
+上述 TCP 拨号、首次下行和 Mux 拒绝日志从 0.3.16 起提供。Mux 关闭时无需调整子流数。若试用 TCP Mux，注意单条连接内的流会共享传输和丢包等待。回环测试中 Xray v26.11.9 配置 `concurrency=8` 仍能向同一条 Mux 发送第 33 路，默认上限 32 会拒绝该请求。可关闭 Mux，或在核实资源余量后按需调整 `limits.max_mux_streams`，例如 128。复现命令为 `python tools/regression.py Regression.test_ss_to_vless_new_streams_while_first_is_active`。
+
+### 当前源码的连接处理
+
+- 普通 TCP 和 Mux TCP 对通过策略检查的 DNS 地址按原顺序去重。仅有同族多个地址时，首选地址 250 毫秒仍未连上就启动第二个，首选立即失败则提前切换。此前默认最久要等 2 秒。双栈仍在两族间错峰 250 毫秒。每次请求最多同时拨两个地址，只向胜出的连接转发请求。后续候选在各自序列中串行尝试，有后备时每次最多等 2 秒或剩余时间的一半，取较小值。单 IP 可用完整预算。REALITY 目标仍在全部地址通过策略检查后串行切换，保留 8 秒拨号总时限。
 - VLESS 响应头写入受应用空闲超时限制。转发的空闲计时从响应头写完开始。握手和数据批次写完后会排出 TLS 缓冲，避免尾部数据等到下一次写入。
 - Mux 主连接在完整帧边界收到 TCP FIN 时，服务端会排空已接收的上传和剩余 TCP 回复。仍有转发进展时延长半关闭宽限期。客户端明确发送子流 End 仍终止该子流。XUDP 每条子流最多保留最近通信的 64 个目标，超过时替换最久没有通信的记录。被替换目标的迟到回复会被丢弃。
 - 0-RTT 票据按每秒 8 次新连接估算复用时长。默认 1,024 个防重放记录，对客户端宣告 128 秒，服务端保留 130 秒。配置中的 `600s` 仍是上限。实际宣告时长取复用预算除以 8（向下取整，至少 1 秒）与配置时长扣除在途余量后的较小值。在途余量取配置时长的一半向下取整，最多 2 秒。`0s` 仍关闭恢复。换票只影响新连接，持续使用时会增加完整握手次数。
