@@ -106,6 +106,8 @@ elif kind == "core":
         security = f"reality&sni={config.get('server_name', 'www.nvidia.com')}&pbk=key&sid=abcd&spx=%2Frandom" + ("&pqv=verify-key" if config.get("reality_mldsa65_seed") else "") if config["reality"] else "none"
         flow = "&flow=xtls-rprx-vision" if config.get("vision") else ""
         print(f"vless://{config['users'][0]}@{options['--host']}:{config['listen'].rsplit(':', 1)[1]}?encryption=key&security={security}&type=tcp{flow}")
+    elif command == "xray-outbound":
+        print(json.dumps({"protocol": "vless", "settings": {"address": options["--host"], "id": config["users"][0]}}))
     elif command == "check": print("configuration valid")
     else: raise AssertionError("must not reconfigure existing nodes")
 else: raise AssertionError(kind)
@@ -289,6 +291,22 @@ class ManagerTests(unittest.TestCase):
         self.assertNotIn("（实验性，X25519）", result.stdout)
         self.assertEqual(self.configs(), {})
         self.assertFalse(self.calls())
+
+    def test_xray_export_reads_selected_node_without_restarting_it(self):
+        self.run_menu("1\n1\n1\n18443\n0\n", VENC_DEFAULT_HOST="example.com")
+        before = self.configs()
+        first_export_call = len(self.calls())
+        node, = before
+        uuid = json.loads(before[node])["users"][0]
+        for command in ("1\n4\n0\n0\n", "1\n4\n1\n0\n"):
+            result = self.run_menu(command)
+            if command.startswith("1\n4\n0"):
+                self.assertNotIn(uuid, result.stdout)
+            else:
+                self.assertIn('"address": "example.com"', result.stdout)
+                self.assertIn(uuid, result.stdout)
+            self.assertEqual(before, self.configs())
+        self.assertTrue(all(c[0] == "is-active" for c in self.calls()[first_export_call:]))
 
     def test_submenus_scope_actions_and_return_home(self):
         result = self.run_menu("1\n1\n1\n18443\n2\n4\n1\n2\n3\n1\n1\n2\n\n0\n")

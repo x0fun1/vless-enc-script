@@ -168,6 +168,47 @@ class Regression(unittest.TestCase):
             self.assertTrue(created.startswith(f"vless://{uid}@"))
             self.assertEqual(json.loads(path.read_bytes())["limits"]["max_mux_streams"], 128)
 
+    def test_xray_outbound_preserves_credentials_and_mux_formats(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "config.json"
+
+            def run(command, host, *extra):
+                return subprocess.check_output([RUST, command, "--config", path, "--host", host, *extra],
+                                               creationflags=CREATE_FLAGS)
+
+            for options in ([], ["--reality", "--vision", "--mldsa65"]):
+                path.unlink(missing_ok=True)
+                link = run("init", "example.com", *options)
+                parsed = urllib.parse.urlsplit(link.decode().strip())
+                query = urllib.parse.parse_qs(parsed.query)
+                original = path.read_bytes()
+                outbound = json.loads(run("xray-outbound", "example.com"))
+                self.assertEqual(set(outbound), {"settings", "streamSettings", "mux", "protocol"})
+                self.assertEqual(outbound["protocol"], "vless")
+                self.assertEqual(outbound["mux"], {"enabled": True, "concurrency": 128})
+                settings = {"address": parsed.hostname, "port": parsed.port, "id": parsed.username,
+                            "encryption": query["encryption"][0], "multiplex": {"maxInnerConns": 128}}
+                stream = {"network": "tcp", "security": query["security"][0]}
+                if options:
+                    settings["flow"] = query["flow"][0]
+                    stream["realitySettings"] = {
+                        "serverName": query["sni"][0], "fingerprint": query["fp"][0],
+                        "publicKey": query["pbk"][0], "shortId": query["sid"][0],
+                        "spiderX": query["spx"][0], "mldsa65Verify": query["pqv"][0]}
+                self.assertEqual(outbound["settings"], settings)
+                self.assertEqual(outbound["streamSettings"], stream)
+                for host in ("::1", "[::1]"):
+                    self.assertEqual(json.loads(run("xray-outbound", host))["settings"]["address"], "::1")
+                self.assertEqual(run("link", "example.com"), link)
+                self.assertEqual(path.read_bytes(), original)
+                for limit in (64, 256):
+                    value = json.loads(original)
+                    value["limits"]["max_mux_streams"] = limit
+                    path.write_text(json.dumps(value))
+                    result = json.loads(run("xray-outbound", "example.com"))
+                    self.assertEqual(result["settings"]["multiplex"]["maxInnerConns"], min(limit, 128))
+                    self.assertEqual("mux" in result, limit >= 128)
+
     def test_mux_default_migration_preserves_links_and_custom_limits(self):
         with tempfile.TemporaryDirectory() as directory:
             path = pathlib.Path(directory) / "config.json"

@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 umask 077
 
-VENC_VERSION="0.3.17"
+VENC_VERSION="0.3.18"
 
 # VENC_ROOT is useful for isolated regression tests; production defaults to /.
 PREFIX=${VENC_ROOT:-}
@@ -134,6 +134,15 @@ save_private_file() {
     if ! printf '%s\n' "$value" > "$temporary" || ! chmod 0600 "$temporary" || ! mv -Tf "$temporary" "$path"; then
         rm -f "$temporary"; return 1
     fi
+}
+show_xray_outbound() {
+    local directory host outbound
+    select_node || return 0
+    directory=$(node_dir "$SELECTED") || return 1
+    host=$(<"$directory/public-host") || { fail '节点缺少公网地址。'; return 1; }
+    outbound=$("$CORE" xray-outbound --config "$directory/config.json" --host "$host") || return 1
+    printf '\n仅复制下方 JSON，保存为私密的 .json 文件。含节点凭据，请勿公开。\n'
+    printf '在 v2rayN 添加自定义出站，选择 Xray，导入文件并将它设为链式代理的落地节点。\n%s\n' "$outbound"
 }
 show_node_info() {
     local id=$1 link port uuid host directory
@@ -478,7 +487,7 @@ main() {
     if [[ ! -t 0 && -t 1 && -r /dev/tty ]]; then exec </dev/tty; fi
     while true; do
         case "$section" in
-            1) printf '\n节点管理\n1. 创建节点\n2. 查看节点信息和链接\n3. 删除指定节点\n' ;;
+            1) printf '\n节点管理\n1. 创建节点\n2. 查看节点信息和链接\n3. 删除指定节点\n4. 导出 Xray Mux 出站（v2rayN）\n' ;;
             2) printf '\n服务与日志\n1. 查看节点状态\n2. 查看节点日志\n3. 启动指定节点\n4. 停止指定节点\n5. 重启所有运行中的节点\n' ;;
             3) printf '\n系统维护\n1. 更新脚本并迁移旧版节点\n2. 设置 IPv4 优先（保留 IPv6）\n3. TCP 测速与调优\n4. 卸载核心和全部节点\n' ;;
             '')
@@ -495,6 +504,7 @@ main() {
             1/1) create_node || true ;;
             1/2) show_node || true ;;
             1/3) delete_node || true ;;
+            1/4) show_xray_outbound || true ;;
             2/1) manage_service status || true ;;
             2/2) manage_service logs || true ;;
             2/3) manage_service start || true ;;

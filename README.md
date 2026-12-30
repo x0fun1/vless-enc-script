@@ -2,7 +2,7 @@
 
 独立 Rust 实现的 VLESS Encryption 核心，协议参照 Xray-core `v26.11.9`。支持 TCP、UDP、Mux、XUDP；另提供**实验性的 XTLS Vision（直连 TCP）**和 **REALITY + VLESS Encryption**，REALITY 可选 ML-DSA-65 证书证明。不启动或嵌入 Go Xray。客户端必须支持 VLESS Encryption 的 `encryption` 参数。
 
-当前版本为 **0.3.17**。每条 Mux 连接默认允许 128 路并发子流。使用配套安装器升级会自动迁移旧节点，客户端链接不变。升级会重启运行中的节点，建议避开长时间传输。
+当前版本为 **0.3.18**。新增 [Xray Mux 出站导出](#在-v2rayn-中使用-xray-mux)，适配 26.12.22 和 26.11.9，默认每条连接最多 128 路。现有分享链接不变。升级会重启运行中的节点，建议避开长时间传输。
 
 0.3.11 降低了 TCP、UDP 和 Mux 的内存开销，缩短了 REALITY 重复连接的等待时间。0.3.12 改为全数字菜单，增加可选的整机 TCP 调优和出口整形。性能对照、客户端互通范围及限制见[服务端优化验证](docs/SERVER_PERFORMANCE.md)。
 
@@ -21,7 +21,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 脚本下载对应架构的预编译核心和同版本部署包，校验 SHA-256，安装核心、服务模板、`venc` 和 IPv4 设置脚本，随后进入菜单。**安装本身不生成节点、UUID、密钥或客户端链接。** 服务器不需要 Rust/Cargo，不进行编译。
 
 ```text
-VLESS+ENC 多节点管理 v0.3.17
+VLESS+ENC 多节点管理 v0.3.18
 1. 节点管理
 2. 服务与日志
 3. 系统维护
@@ -32,11 +32,22 @@ VLESS+ENC 多节点管理 v0.3.17
 
 | 主菜单 | 子菜单 |
 | --- | --- |
-| 1 节点管理 | 1 创建，2 查看信息和链接，3 删除指定节点 |
+| 1 节点管理 | 1 创建，2 查看信息和链接，3 删除指定节点，4 导出 Xray Mux 出站 |
 | 2 服务与日志 | 1 状态，2 日志，3 启动，4 停止，5 重启全部运行中的节点 |
 | 3 系统维护 | 1 更新并迁移旧节点，2 设置 IPv4 优先，3 TCP 测速与调优，4 卸载核心和全部节点 |
 
 旧版 0.3.11 运行 `sudo venc` 后输入 `10`，按旧提示输入 `y` 更新。更新会重启运行中的服务，建议避开视频播放时段。从 0.3.12 更新可选 `3 → 1` 后按 `1`，已启用 TCP 调优的主机会自动维护之前保存的目标。首次安装需从菜单启用调优。自动输入菜单编号的脚本需按上表调整。
+
+### 在 v2rayN 中使用 Xray Mux
+
+Xray 26.12.22 忽略出站顶层的旧版 `mux` 字段。只更新服务端、重新导入普通链接或勾选旧版客户端开关，均不能让新版内核识别这个字段。已经使用 `settings.multiplex` 的客户端可以沿用原配置。
+
+1. 在服务器运行 `sudo venc`，选 `3 → 1`，确认版本后按 `1` 更新。返回菜单选 `1 → 4`，再选落地节点。导出不会重启服务或重置 UUID 和密钥。
+2. 仅复制从第一个 `{` 到最后一个 `}` 的 JSON，在个人设备上保存为 UTF-8 文件，例如 `vless-mux.json`。文件含节点登录凭据，请勿分享或提交到仓库。
+3. 在 v2rayN 选择 **添加自定义出站**，选择 **Xray** 并导入此文件。将这个出站替换到原链式代理的落地位置，保留原前置节点。不要选择“添加自定义配置”。若单独使用该出站，会直接连接落地。
+4. 重新连接。新版日志可能提示忽略旧版 `mux`，请确认生成的 VLESS 出站中仍有 `settings.multiplex.maxInnerConns`。新旧字段分别服务于两版内核。排查时可短时打开落地连接日志，确认多个 `mux_stream` 共用同一个 `connection` 编号。
+
+自定义出站是导出时的快照，地址、端口或凭据变更后需重新导入。其他客户端仍可使用原链接。详见[链式代理互通检查](rust-core/README.md#不同前置协议与-vless--enc-落地)。
 
 ### SS 中转与 VLESS 多路复用
 
@@ -153,4 +164,4 @@ python3 tools/interop.py --rust target/release/vless-rust --reality --vision --m
 python3 tools/regression.py
 ```
 
-互通测试使用固定的 Xray-core v26.11.9。Windows localhost 和 Debian 13 / `www.nvidia.com` 的结果不代表其他公网目标兼容或完整 fingerprint parity。2026-11-24 的 Debian 13 / systemd 实机记录对应 v0.3.1，尚未在 v0.3.17 上复测实机升级。核心尚未经过独立安全审计；实际验证记录见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)，审计缺口和报告流程见 [SECURITY.md](SECURITY.md)。仓库地图、Windows 前置条件和不可覆盖的版本发布流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+基础互通测试使用 Xray-core v26.11.9，Mux 导出另测了 v26.12.22。Windows localhost 和 Debian 13 / `www.nvidia.com` 的结果不代表其他公网目标兼容或完整 fingerprint parity。2026-11-24 的 Debian 13 / systemd 实机记录对应 v0.3.1，尚未在 v0.3.18 上复测实机升级。核心尚未经过独立安全审计；实际验证记录见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)，审计缺口和报告流程见 [SECURITY.md](SECURITY.md)。仓库地图、Windows 前置条件和不可覆盖的版本发布流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。

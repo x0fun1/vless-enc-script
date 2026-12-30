@@ -1,6 +1,6 @@
 # 独立 VLESS Encryption Rust 核心
 
-版本 **0.3.17**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
+版本 **0.3.18**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
 
 本项目尚未经过独立安全审计。普通 Encryption 基线和后续实验功能的验证范围分别记录于 [VALIDATION.md](VALIDATION.md)。Debian 13 上的 v0.3.1 systemd 三节点及 NVIDIA target smoke 已完成；临时节点已删除并恢复原 0.2.0 安装。长时间运行、移动网络、其他公网目标和完整 fingerprint parity 尚未验证；off-host 入站测试未做。
 
@@ -144,7 +144,7 @@ systemctl restart vless-rust@node-<ID>
 
 旧版单节点和所有模板实例统一写入 `vless-rust` 日志命名空间。安装器为此命名空间启用持久存储，并配置 journald 的 `MaxRetentionSec=25h` 与 `MaxFileSec=1h`。项目 timer 每小时轮转并清理超过 25 小时的归档日志，重启后会补跑错过的日历任务。清理服务依赖命名空间 journald，并只对该命名空间的日志目录开放写权限。多留一个小时用于 journal 文件边界，日志至少滚动保留一天，通常约 25–26 小时，不会在某个整点清空当天日志。策略只应用于 vless-rust 节点，不改变主机其他服务的日志设置；空间不足或高日志量触发 journald 空间上限时，实际时长仍可能缩短。
 
-不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.17` release 下载二进制、部署包和 SHA-256 文件。
+不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.18` release 下载二进制、部署包和 SHA-256 文件。
 
 ## 从现有普通节点迁移
 
@@ -183,6 +183,31 @@ sudo systemctl enable --now vless-rust
 | `allow_private_destinations` | false | 是否允许代理及 REALITY fallback / 采样 / 探测连接内网、回环与特殊用途目标 |
 
 TCP keepalive 不会重置应用空闲计时，也不能维持已经断开的 TCP 会话。需要超过 15 分钟无数据仍保持的应用可增大 `idle_timeout_secs`；增大会让空闲连接占用资源更久。UDP 没有 TCP keepalive。
+
+### 不同前置协议与 VLESS + ENC 落地
+
+以下为 Windows 回环测试，落地使用 vless-rust 0.3.18 的普通 TCP + ENC，未开启 Vision 或 REALITY。客户端负责串联两个节点。表中“单条”按前置服务器到落地的 TCP 连接计数，前置的 QUIC 会话和落地到各目标的连接另计。
+
+| 前置 | 实测客户端路径 | 结果 |
+| --- | --- | --- |
+| SS、Trojan TLS / WS + TLS、VMess TCP / WS + TLS、VLESS TLS、Hysteria 2 | Xray 原生 `dialerProxy` | 普通转发及单条 128 路 TCP 均通过。Hysteria 2 空闲保活见下文 |
+| AnyTLS、Hysteria 1 / 2、TUIC v5 | Xray 通过本机 SOCKS5 接入 sing-box 1.13.12 | 普通转发及单条 128 路 TCP 均通过 |
+| AnyTLS、Hysteria 1 / 2、TUIC v5 | Mihomo 1.19.25 原生 `dialer-proxy` | 关闭 VLESS 出站的 `smux` 后通过。AnyTLS 对照测试开启 `smux` 时，落地收到 `sp.mux.sing-box.arpa:444`，首个请求失败 |
+
+每组还检查了 256 KiB TCP、TLS 及 1、100、1400 字节的 UDP 回显。UDP 测试使用临时端口，未覆盖 UDP/443。Hysteria 和 TUIC 前置本身要能通过 UDP 到达中转端口。测试未覆盖 Shadowrocket、实际机场的连接限制或网络切换。
+
+**核对客户端生成的配置。** Xray 26.11.9 使用出站顶层的 `mux`。Xray 26.12.22 [忽略旧字段](https://github.com/XTLS/Xray-core/blob/v26.12.22/infra/conf/xray.go#L369)，在 VLESS 出站的 [`settings.multiplex`](https://github.com/XTLS/Xray-core/blob/v26.12.22/infra/conf/vless.go#L198-L205) 中设置 `maxInnerConns`。使用 `vless-rust xray-outbound --config FILE --host HOST` 或 [venc 菜单](../README.md#在-v2rayn-中使用-xray-mux) 导出单个出站。输出使用配置中的首个用户，保留可选的 REALITY、ML-DSA-65 和 Vision 参数，不包含服务端私钥。由 [v2rayN 的自定义出站处理逻辑](https://github.com/2dust/v2rayN/blob/7.25.6/v2rayN/ServiceLib/Services/CoreConfig/V2ray/V2rayConfigTemplateService.cs) 写入链路的 `tag` 和 `dialerProxy`。默认同时写入两种 TCP 复用字段，上限 128，不显式指定独立 XUDP 池或 UDP/443 策略。手动将服务端上限设为低于 128 时，导出仅启用新版复用，以免 26.11.9 将并发数上调至 128。仅提高服务端上限无法启用客户端复用。对照测试中，旧格式 `mux.enabled=true`、`concurrency=8` 在 26.12.22 上产生了 12 条落地连接，改用新格式后相同 12 路请求只用 1 条。
+
+**Hysteria 2 空闲超时。** 在 0.3.17 的前置协议对照测试中，两版 Xray 使用原生 Hysteria 2 前置时，保留一路 TCP 子流并停止收发，约 30 秒后出现 `timeout: no recent network activity`。只在客户端 Hysteria 2 出站的 `streamSettings.finalmask.quicParams.keepAlivePeriod` 设置为 `10` 秒，两版均能在空闲 75 秒后继续使用旧子流并在同一连接上新建子流。该设置作用于[前置 QUIC 会话](https://github.com/XTLS/Xray-core/blob/v26.12.22/transport/internet/hysteria/dialer.go#L85-L111)。保持默认时，26.12.22 通过 sing-box 桥接的 Hysteria 2 也通过了 75 秒测试。复现时给下面第二条命令追加 `--protocol hy2 --streams 12 --idle 75`，再加 `--hy2-keepalive` 对比。
+
+从 `rust-core` 目录运行，需准备 release 核心、OpenSSL 和对应的客户端二进制。每轮在临时目录生成测试凭据及证书，监听本机回环地址。省略 `--sing-box` 仅测 Xray 原生路径。
+
+```bash
+python tools/chain_interop.py --xray /path/to/xray-26.11.9 --sing-box /path/to/sing-box
+python tools/chain_interop.py --xray /path/to/xray-26.12.22 --sing-box /path/to/sing-box
+python tools/chain_interop.py --xray /path/to/xray-26.12.22 --protocol ss --reality
+python tools/chain_interop.py --mihomo /path/to/mihomo --sing-box /path/to/sing-box
+```
 
 ### 排查链式代理中视频流畅、评论和图片加载慢
 

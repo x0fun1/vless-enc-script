@@ -51,7 +51,7 @@ fn public_key(private: &[u8]) -> Result<Vec<u8>> {
     )
 }
 
-fn subscription(config: &Config, host: &str) -> Result<String> {
+fn client_encryption(config: &Config, host: &str) -> Result<String> {
     ensure!(
         !host.is_empty()
             && host
@@ -73,6 +73,65 @@ fn subscription(config: &Config, host: &str) -> Result<String> {
         encryption.push('.');
         encryption.push_str(&URL_SAFE_NO_PAD.encode(public_key(key)?));
     }
+    Ok(encryption)
+}
+
+// A single outbound lets v2rayN supply its own chain tag and dialerProxy.
+// Only public client parameters belong here. Never serialize the server config.
+fn xray_outbound(config: &Config, host: &str) -> Result<serde_json::Value> {
+    use serde_json::json;
+    let encryption = client_encryption(config, host)?;
+    let address = host
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.contains(['[', ']', ':']) {
+        address
+            .parse::<std::net::Ipv6Addr>()
+            .context("invalid IPv6 host")?;
+    }
+    let streams = config
+        .limits
+        .max_mux_streams
+        .min(config::DEFAULT_MUX_STREAMS);
+    let mut outbound = json!({
+        "protocol": "vless",
+        "settings": {
+            "address": address,
+            "port": config.listen.port(),
+            "id": config.users.first().context("missing user UUID")?.to_string(),
+            "encryption": encryption,
+            "multiplex": {"maxInnerConns": streams}
+        },
+        "streamSettings": {"network": "tcp", "security": "none"}
+    });
+    // 26.11.9 rounds positive concurrency <= 128 up to 128. For a lower
+    // server limit, only enable the newer pool, which honors smaller caps.
+    if streams == config::DEFAULT_MUX_STREAMS {
+        outbound["mux"] = json!({"enabled": true, "concurrency": streams});
+    }
+    if config.vision {
+        outbound["settings"]["flow"] = json!("xtls-rprx-vision");
+    }
+    if let Some(reality) = &config.reality {
+        let mut settings = json!({
+            "serverName": reality.server_name,
+            "fingerprint": "chrome",
+            "publicKey": reality.public_key()?,
+            "shortId": reality.short_id,
+            "spiderX": reality.spider_x
+        });
+        if let Some(key) = reality.mldsa65_public_key()? {
+            settings["mldsa65Verify"] = json!(URL_SAFE_NO_PAD.encode(key));
+        }
+        outbound["streamSettings"]["security"] = json!("reality");
+        outbound["streamSettings"]["realitySettings"] = settings;
+    }
+    Ok(outbound)
+}
+
+fn subscription(config: &Config, host: &str) -> Result<String> {
+    let encryption = client_encryption(config, host)?;
     let host = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
     } else {
@@ -684,7 +743,7 @@ fn main() -> Result<()> {
     let command = args.first().map(String::as_str).unwrap_or("help");
     if ["help", "--help", "-h"].contains(&command) {
         println!(
-            "vless-rust {} (reference {REFERENCE})\n\nCommands:\n  init --config FILE --host HOST [--listen-host IP] [--port PORT] [--uuid UUID] [--auth mlkem768] [--mode native|xorpub|random] [--vision] [--reality [--server-name DOMAIN] [--target HOST:PORT] [--mldsa65]]\n  configure --config FILE --host HOST [--listen-host IP] [--port PORT] [--uuid UUID] [--rekey] [--vision|--no-vision] [--mldsa65|--no-mldsa65] [--auth mlkem768] [--mode native|xorpub|random]\n  link --config FILE --host HOST\n  keygen [--auth mlkem768] [--mode native|xorpub|random]\n  check --config FILE\n  run --config FILE\n  version\n  capabilities\n\nAll nodes use ML-KEM-768 authentication. Supports VLESS Encryption and experimental REALITY + XTLS Vision over direct TCP with optional ML-DSA-65 proof. VLESS Encryption retains its ML-KEM-768 + X25519 hybrid ephemeral exchange; REALITY uses X25519 keys for Xray compatibility. Default REALITY SNI/target: www.nvidia.com / www.nvidia.com:443. Target-derived shaping is limited and not full fingerprint replication.\nConfiguration contains private keys: keep them private.",
+            "vless-rust {} (reference {REFERENCE})\n\nCommands:\n  init --config FILE --host HOST [--listen-host IP] [--port PORT] [--uuid UUID] [--auth mlkem768] [--mode native|xorpub|random] [--vision] [--reality [--server-name DOMAIN] [--target HOST:PORT] [--mldsa65]]\n  configure --config FILE --host HOST [--listen-host IP] [--port PORT] [--uuid UUID] [--rekey] [--vision|--no-vision] [--mldsa65|--no-mldsa65] [--auth mlkem768] [--mode native|xorpub|random]\n  link --config FILE --host HOST\n  xray-outbound --config FILE --host HOST\n  keygen [--auth mlkem768] [--mode native|xorpub|random]\n  check --config FILE\n  run --config FILE\n  version\n  capabilities\n\nAll nodes use ML-KEM-768 authentication. Supports VLESS Encryption and experimental REALITY + XTLS Vision over direct TCP with optional ML-DSA-65 proof. VLESS Encryption retains its ML-KEM-768 + X25519 hybrid ephemeral exchange; REALITY uses X25519 keys for Xray compatibility. Default REALITY SNI/target: www.nvidia.com / www.nvidia.com:443. Target-derived shaping is limited and not full fingerprint replication.\nConfiguration contains private keys: keep them private.",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -755,10 +814,10 @@ fn main() -> Result<()> {
         let value = args.get(i + 1).context("missing option value")?;
         match (command, option) {
             (
-                "run" | "check" | "init" | "configure" | "link" | "migrate-mux",
+                "run" | "check" | "init" | "configure" | "link" | "xray-outbound" | "migrate-mux",
                 "--config" | "-config",
             ) => path = Some(value),
-            ("init" | "configure" | "link", "--host") => host = Some(value),
+            ("init" | "configure" | "link" | "xray-outbound", "--host") => host = Some(value),
             ("init" | "configure", "--listen-host") => {
                 listen_host = Some(
                     value
@@ -843,6 +902,11 @@ fn main() -> Result<()> {
             let link = subscription(&config, host)?;
             write_new_config(path, &config)?;
             println!("{link}");
+        }
+        "xray-outbound" => {
+            let config = Config::load(Path::new(path.context("--config required")?))?;
+            let outbound = xray_outbound(&config, host.context("--host required")?)?;
+            println!("{}", serde_json::to_string_pretty(&outbound)?);
         }
         "link" => {
             let config = Config::load(Path::new(path.context("--config required")?))?;

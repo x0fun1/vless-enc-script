@@ -221,6 +221,12 @@ v0.3.9 发布后核验发现，本地安装器的成功提示仍写死为 `0.3.7
 - `cargo build --locked --release --offline` 通过。Rust 单元测试 83 项通过，1 项默认忽略。部署和菜单回归 31 项通过。
 - TCP 测试使用临时目录与模拟命令，覆盖按需安装、回车确认、取消、维护与恢复、旧版状态和 CAKE 参数修复。Linux 发布流程另行验证实际软件包安装、systemd 单元和隔离网络中的 TCP 参数。
 
+## v0.3.18 发布前检查（Windows）
+
+- Windows release 二进制 SHA-256 为 `b31f074af7eebc6a6fed0b135fd5fe4ae03e1d179797e9d8f93509b44d8f7117`。Rust 测试 95 项通过，默认忽略缓存基准。格式、严格 Clippy、23 个模型、32 项部署菜单及 16 项 TCP 调优检查通过。CLI 与网络回归通过 26 项，Windows 跳过 Unix 文件权限检查。
+- `tools/chain_interop.py` 使用核心实际导出的单个出站，加上链式代理所需的 `dialerProxy`。分别用 Xray 26.11.9 和 26.12.22 对 11 种前置路径检查开启和关闭 Mux 的表现，共 44 组。开启后 128 路并发 TCP 仅建立 1 条到落地的连接，关闭对照为 8 路使用 8 条连接。SS 前置加 REALITY、Vision、ML-DSA-65 另测 4 组。Mihomo 1.19.25 关闭 SMUX 测试 4 组。以上均通过。原有 Xray 26.11.9 互通测试通过 15 组普通模式及 2 组 REALITY + Vision + ML-DSA-65 快速测试。
+- 用 v0.3.16 创建普通及 REALITY + Vision + ML-DSA-65 节点，在隔离目录模拟 Linux 服务管理、权限与文件锁，迁移后通过 `venc` 菜单 1 → 4 导出，同一份 JSON 均通过两版 Xray 配置检查。旧分享链接逐字节不变。模拟安装与注入故障回滚通过。未操作实际 v2rayN 图形界面、Shadowrocket、机场线路或生产服务器。
+
 ## v0.3.17 发布前检查（Windows）
 
 - Windows release 二进制 SHA-256 为 `100cf441d6d56966082f6fde355ce61f8c43ef2238aaadfd0725e734317a1dbf`。Rust 测试 95 项通过，默认忽略缓存基准。格式、严格 Clippy、23 个模型、31 项部署菜单及 16 项 TCP 调优检查通过。CLI 与网络回归通过 25 项，Windows 跳过 Unix 文件权限检查。
