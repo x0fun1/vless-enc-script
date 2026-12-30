@@ -1,6 +1,6 @@
 # 独立 VLESS Encryption Rust 核心
 
-版本 **0.3.18**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
+版本 **0.3.19**。协议参照固定的 **Xray-core v26.11.9**，编译工具链固定为 **Rust 1.100.0**，依赖通过 `Cargo.lock` 锁定。进程自身完成加密握手、记录层和转发，不启动或嵌入 Go Xray。
 
 本项目尚未经过独立安全审计。普通 Encryption 基线和后续实验功能的验证范围分别记录于 [VALIDATION.md](VALIDATION.md)。Debian 13 上的 v0.3.1 systemd 三节点及 NVIDIA target smoke 已完成；临时节点已删除并恢复原 0.2.0 安装。长时间运行、移动网络、其他公网目标和完整 fingerprint parity 尚未验证；off-host 入站测试未做。
 
@@ -109,7 +109,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 
 菜单类型 1 是普通 Encryption，类型 2 为 REALITY + Vision，两类均使用 ML-KEM-768 + X25519 混合密钥交换和 ML-KEM-768 Encryption 认证。ML-DSA-65 可在类型 2 创建时额外选择开启（默认关闭）。SNI / 目标默认 `www.nvidia.com` / `www.nvidia.com:443`，可以分别自定义。公网地址自动检测，UUID 和密钥自动生成。可直接运行 `sudo venc` 管理节点。主菜单和子菜单均输入数字，每次按回车提交。
 
-- **1 节点管理**（1 创建、2 查看信息和链接、3 删除）
+- **1 节点管理**（1 创建、2 查看信息和链接、3 删除、4 导出 Xray Mux 出站 JSON）
 - **2 服务与日志**（1 状态、2 日志、3 启动、4 停止、5 重启运行中的节点）
 - **3 系统维护**（1 更新迁移、2 IPv4 优先、3 [TCP 测速与调优](../README.md#tcp-测速与调优)、4 卸载全部）
 
@@ -121,7 +121,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 
 - 新节点目录：`/usr/local/etc/vless-rust/nodes/node-<32位UUID>/`。
 - 配置：目录内 `config.json`，`root:vless-rust`、`0640`；目录为 `0750`。
-- 公网地址和链接：目录内 `public-host`、`link.txt`，`root`、`0600`。
+- 公网地址和通用链接：目录内 `public-host`、`link.txt`，`root`、`0600`。专用链接按需生成，不额外写入磁盘。
 - 新节点服务：`vless-rust@node-<32位UUID>.service`，独立系统账户，允许监听低端口。
 - 旧版单节点自动显示为 `legacy`，仍使用原 `config.json`、`public-host` 和 `vless-rust.service`；选择菜单 3 → 1 前不改写。菜单 3 → 1 会保留 UUID、端口、Encryption/Reality 凭据及原启停状态，将其迁入节点目录并切换到实例服务。旧版配置缺少公网地址时会提示输入。
 - 配置仍存在的已停止节点保留端口分配，防止之后重启时冲突；删除节点才释放分配。
@@ -144,7 +144,7 @@ systemctl restart vless-rust@node-<ID>
 
 旧版单节点和所有模板实例统一写入 `vless-rust` 日志命名空间。安装器为此命名空间启用持久存储，并配置 journald 的 `MaxRetentionSec=25h` 与 `MaxFileSec=1h`。项目 timer 每小时轮转并清理超过 25 小时的归档日志，重启后会补跑错过的日历任务。清理服务依赖命名空间 journald，并只对该命名空间的日志目录开放写权限。多留一个小时用于 journal 文件边界，日志至少滚动保留一天，通常约 25–26 小时，不会在某个整点清空当天日志。策略只应用于 vless-rust 节点，不改变主机其他服务的日志设置；空间不足或高日志量触发 journald 空间上限时，实际时长仍可能缩短。
 
-不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.18` release 下载二进制、部署包和 SHA-256 文件。
+不能与其他服务在相同监听地址和端口同时运行。安装不负责停止原 Xray；更新正在运行的节点会短暂中断已有连接。远程一键入口从 `vless-rust-v0.3.19` release 下载二进制、部署包和 SHA-256 文件。
 
 ## 从现有普通节点迁移
 
@@ -184,9 +184,20 @@ sudo systemctl enable --now vless-rust
 
 TCP keepalive 不会重置应用空闲计时，也不能维持已经断开的 TCP 会话。需要超过 15 分钟无数据仍保持的应用可增大 `idle_timeout_secs`；增大会让空闲连接占用资源更久。UDP 没有 TCP keepalive。
 
+### 同一节点的两种分享链接
+
+创建节点后或通过 `sudo venc` 选择 **1 → 2** 时，菜单分别输出通用链接和 v2rayN 专用链接。命令行可以单独读取其中一种，原有 `link` 的输出仍然只有一行。
+
+```bash
+vless-rust link --config FILE --host HOST
+vless-rust v2rayn-link --config FILE --host HOST
+```
+
+专用链接使用 [v2rayN 7.25.6 的 InnerFmt 格式](https://github.com/2dust/v2rayN/blob/7.25.6/v2rayN/ServiceLib/Handler/Fmt/InnerFmt.cs)，将 `xray-outbound` 的结果嵌入 `CustomOutboundObj`，以无填充的 Base64URL 编码。它包含与通用链接相同的客户端凭据，不含服务端私钥。导入步骤见[客户端说明](../README.md#在-v2rayn-中使用-xray-mux)。导入后仍需指定前置节点。
+
 ### 不同前置协议与 VLESS + ENC 落地
 
-以下为 Windows 回环测试，落地使用 vless-rust 0.3.18 的普通 TCP + ENC，未开启 Vision 或 REALITY。客户端负责串联两个节点。表中“单条”按前置服务器到落地的 TCP 连接计数，前置的 QUIC 会话和落地到各目标的连接另计。
+以下为 Windows 回环测试，落地使用 vless-rust 0.3.19 的普通 TCP + ENC，未开启 Vision 或 REALITY。客户端负责串联两个节点。表中“单条”按前置服务器到落地的 TCP 连接计数，前置的 QUIC 会话和落地到各目标的连接另计。
 
 | 前置 | 实测客户端路径 | 结果 |
 | --- | --- | --- |
@@ -196,7 +207,7 @@ TCP keepalive 不会重置应用空闲计时，也不能维持已经断开的 TC
 
 每组还检查了 256 KiB TCP、TLS 及 1、100、1400 字节的 UDP 回显。UDP 测试使用临时端口，未覆盖 UDP/443。Hysteria 和 TUIC 前置本身要能通过 UDP 到达中转端口。测试未覆盖 Shadowrocket、实际机场的连接限制或网络切换。
 
-**核对客户端生成的配置。** Xray 26.11.9 使用出站顶层的 `mux`。Xray 26.12.22 [忽略旧字段](https://github.com/XTLS/Xray-core/blob/v26.12.22/infra/conf/xray.go#L369)，在 VLESS 出站的 [`settings.multiplex`](https://github.com/XTLS/Xray-core/blob/v26.12.22/infra/conf/vless.go#L198-L205) 中设置 `maxInnerConns`。使用 `vless-rust xray-outbound --config FILE --host HOST` 或 [venc 菜单](../README.md#在-v2rayn-中使用-xray-mux) 导出单个出站。输出使用配置中的首个用户，保留可选的 REALITY、ML-DSA-65 和 Vision 参数，不包含服务端私钥。由 [v2rayN 的自定义出站处理逻辑](https://github.com/2dust/v2rayN/blob/7.25.6/v2rayN/ServiceLib/Services/CoreConfig/V2ray/V2rayConfigTemplateService.cs) 写入链路的 `tag` 和 `dialerProxy`。默认同时写入两种 TCP 复用字段，上限 128，不显式指定独立 XUDP 池或 UDP/443 策略。手动将服务端上限设为低于 128 时，导出仅启用新版复用，以免 26.11.9 将并发数上调至 128。仅提高服务端上限无法启用客户端复用。对照测试中，旧格式 `mux.enabled=true`、`concurrency=8` 在 26.12.22 上产生了 12 条落地连接，改用新格式后相同 12 路请求只用 1 条。
+**核对客户端生成的配置。** Xray 26.11.9 使用出站顶层的 `mux`。Xray 26.12.22 [忽略旧字段](https://github.com/XTLS/Xray-core/blob/v26.12.22/infra/conf/xray.go#L369)，在 VLESS 出站的 [`settings.multiplex`](https://github.com/XTLS/Xray-core/blob/v26.12.22/infra/conf/vless.go#L198-L205) 中设置 `maxInnerConns`。专用链接和菜单 1 → 4 的 JSON 使用同一份出站配置。输出使用配置中的首个用户，保留可选的 REALITY、ML-DSA-65 和 Vision 参数，不包含服务端私钥。由 [v2rayN 的自定义出站处理逻辑](https://github.com/2dust/v2rayN/blob/7.25.6/v2rayN/ServiceLib/Services/CoreConfig/V2ray/V2rayConfigTemplateService.cs) 写入链路的 `tag` 和 `dialerProxy`。默认同时写入两种 TCP 复用字段，上限 128，不显式指定独立 XUDP 池或 UDP/443 策略。手动将服务端上限设为低于 128 时，导出仅启用新版复用，以免 26.11.9 将并发数上调至 128。仅提高服务端上限无法启用客户端复用。对照测试中，旧格式 `mux.enabled=true`、`concurrency=8` 在 26.12.22 上产生了 12 条落地连接，改用新格式后相同 12 路请求只用 1 条。
 
 **Hysteria 2 空闲超时。** 在 0.3.17 的前置协议对照测试中，两版 Xray 使用原生 Hysteria 2 前置时，保留一路 TCP 子流并停止收发，约 30 秒后出现 `timeout: no recent network activity`。只在客户端 Hysteria 2 出站的 `streamSettings.finalmask.quicParams.keepAlivePeriod` 设置为 `10` 秒，两版均能在空闲 75 秒后继续使用旧子流并在同一连接上新建子流。该设置作用于[前置 QUIC 会话](https://github.com/XTLS/Xray-core/blob/v26.12.22/transport/internet/hysteria/dialer.go#L85-L111)。保持默认时，26.12.22 通过 sing-box 桥接的 Hysteria 2 也通过了 75 秒测试。复现时给下面第二条命令追加 `--protocol hy2 --streams 12 --idle 75`，再加 `--hy2-keepalive` 对比。
 

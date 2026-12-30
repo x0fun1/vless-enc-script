@@ -2,7 +2,7 @@
 
 独立 Rust 实现的 VLESS Encryption 核心，协议参照 Xray-core `v26.11.9`。支持 TCP、UDP、Mux、XUDP；另提供**实验性的 XTLS Vision（直连 TCP）**和 **REALITY + VLESS Encryption**，REALITY 可选 ML-DSA-65 证书证明。不启动或嵌入 Go Xray。客户端必须支持 VLESS Encryption 的 `encryption` 参数。
 
-当前版本为 **0.3.18**。新增 [Xray Mux 出站导出](#在-v2rayn-中使用-xray-mux)，适配 26.12.22 和 26.11.9，默认每条连接最多 128 路。现有分享链接不变。升级会重启运行中的节点，建议避开长时间传输。
+当前版本为 **0.3.19**。创建或查看节点时同时显示通用链接和 [v2rayN 专用链接](#在-v2rayn-中使用-xray-mux)，后者默认开启 128 路 Xray Mux。已有节点无需重建。升级会重启运行中的节点，建议避开长时间传输。
 
 0.3.11 降低了 TCP、UDP 和 Mux 的内存开销，缩短了 REALITY 重复连接的等待时间。0.3.12 改为全数字菜单，增加可选的整机 TCP 调优和出口整形。性能对照、客户端互通范围及限制见[服务端优化验证](docs/SERVER_PERFORMANCE.md)。
 
@@ -21,7 +21,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 脚本下载对应架构的预编译核心和同版本部署包，校验 SHA-256，安装核心、服务模板、`venc` 和 IPv4 设置脚本，随后进入菜单。**安装本身不生成节点、UUID、密钥或客户端链接。** 服务器不需要 Rust/Cargo，不进行编译。
 
 ```text
-VLESS+ENC 多节点管理 v0.3.18
+VLESS+ENC 多节点管理 v0.3.19
 1. 节点管理
 2. 服务与日志
 3. 系统维护
@@ -40,14 +40,16 @@ VLESS+ENC 多节点管理 v0.3.18
 
 ### 在 v2rayN 中使用 Xray Mux
 
-Xray 26.12.22 忽略出站顶层的旧版 `mux` 字段。只更新服务端、重新导入普通链接或勾选旧版客户端开关，均不能让新版内核识别这个字段。已经使用 `settings.multiplex` 的客户端可以沿用原配置。
+升级后运行 `sudo venc`，选择 **1 → 2** 并输入节点编号，或直接回车查看全部节点。创建新节点后也会显示以下两条链接。
 
-1. 在服务器运行 `sudo venc`，选 `3 → 1`，确认版本后按 `1` 更新。返回菜单选 `1 → 4`，再选落地节点。导出不会重启服务或重置 UUID 和密钥。
-2. 仅复制从第一个 `{` 到最后一个 `}` 的 JSON，在个人设备上保存为 UTF-8 文件，例如 `vless-mux.json`。文件含节点登录凭据，请勿分享或提交到仓库。
-3. 在 v2rayN 选择 **添加自定义出站**，选择 **Xray** 并导入此文件。将这个出站替换到原链式代理的落地位置，保留原前置节点。不要选择“添加自定义配置”。若单独使用该出站，会直接连接落地。
-4. 重新连接。新版日志可能提示忽略旧版 `mux`，请确认生成的 VLESS 出站中仍有 `settings.multiplex.maxInnerConns`。新旧字段分别服务于两版内核。排查时可短时打开落地连接日志，确认多个 `mux_stream` 共用同一个 `connection` 编号。
+| 分享链接 | 使用方法 |
+| --- | --- |
+| 通用链接 `vless://` | Shadowrocket 等客户端沿用原链接，按需在客户端开启 Mux。 |
+| v2rayN 专用链接 `v2rayn://outbound/` | 复制整条链接，在 v2rayN 主窗口按 **Ctrl + V** 导入。它会添加一个 Xray 自定义出站，默认每条 Mux 连接最多 128 路。 |
 
-自定义出站是导出时的快照，地址、端口或凭据变更后需重新导入。其他客户端仍可使用原链接。详见[链式代理互通检查](rust-core/README.md#不同前置协议与-vless--enc-落地)。
+使用链式代理时，把新出站放到原来的落地位置，保留 SS 等前置节点。单独启用这个出站会直接连接落地。更新服务端不会自动替换客户端已保存的出站。两条链接均含登录凭据，请勿公开。
+
+专用链接已用 v2rayN 7.25.6 的解析器验证，内含 Xray 26.12.22 使用的 `settings.multiplex` 和 26.11.9 使用的 `mux`。新版内核提示忽略旧版字段属预期行为。如果客户端无法识别专用链接，仍可在菜单 **1 → 4** 导出 JSON，保存为私密文件后在 v2rayN 选择“添加自定义出站”并指定 Xray。节点地址、端口或凭据变化后需要重新导入。详见[链式代理互通检查](rust-core/README.md#不同前置协议与-vless--enc-落地)。
 
 ### SS 中转与 VLESS 多路复用
 
@@ -106,7 +108,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 
 - `config.json`：私钥配置，`root:vless-rust`、`0640`。
 - `public-host`：该节点的公网地址，`0600`。
-- `link.txt`：该节点的客户端分享链接，`0600`。
+- `link.txt`：该节点的通用分享链接，`0600`。v2rayN 专用链接在查看时生成。
 
 菜单 **1 → 2** 可查看指定节点，回车查看全部；链接从当前配置重新生成，不依赖历史终端输出。菜单 **2 → 5** 会重启所有当前运行中的节点核心，确认后才执行，已停止的节点保持停止状态。**3 → 4** 确认后卸载全部节点，并恢复本脚本托管的 TCP 和 IPv4 设置。
 
@@ -164,4 +166,4 @@ python3 tools/interop.py --rust target/release/vless-rust --reality --vision --m
 python3 tools/regression.py
 ```
 
-基础互通测试使用 Xray-core v26.11.9，Mux 导出另测了 v26.12.22。Windows localhost 和 Debian 13 / `www.nvidia.com` 的结果不代表其他公网目标兼容或完整 fingerprint parity。2026-11-24 的 Debian 13 / systemd 实机记录对应 v0.3.1，尚未在 v0.3.18 上复测实机升级。核心尚未经过独立安全审计；实际验证记录见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)，审计缺口和报告流程见 [SECURITY.md](SECURITY.md)。仓库地图、Windows 前置条件和不可覆盖的版本发布流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+基础互通测试使用 Xray-core v26.11.9，Mux 导出另测了 v26.12.22。Windows localhost 和 Debian 13 / `www.nvidia.com` 的结果不代表其他公网目标兼容或完整 fingerprint parity。2026-11-24 的 Debian 13 / systemd 实机记录对应 v0.3.1，尚未在 v0.3.19 上复测实机升级。核心尚未经过独立安全审计；实际验证记录见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)，审计缺口和报告流程见 [SECURITY.md](SECURITY.md)。仓库地图、Windows 前置条件和不可覆盖的版本发布流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。

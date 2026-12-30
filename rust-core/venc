@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 umask 077
 
-VENC_VERSION="0.3.18"
+VENC_VERSION="0.3.19"
 
 # VENC_ROOT is useful for isolated regression tests; production defaults to /.
 PREFIX=${VENC_ROOT:-}
@@ -151,7 +151,13 @@ show_node_info() {
     port=$(link_port "$link"); uuid=${link#vless://}; uuid=${uuid%%@*}
     host=$(<"$directory/public-host") || return 1
     printf '\n节点: %s\n地址: %s\n端口: %s/TCP\nUUID: %s\n服务: %s\n' "$id" "$host" "$port" "$uuid" "$(node_service "$id")"
-    printf '客户端链接:\n%s\n' "$link"
+    printf '\n通用节点链接（Shadowrocket 等）\n%s\n' "$link"
+    printf '\nv2rayN 专用链接（Xray Mux，默认 128 路）\n'
+    "$CORE" v2rayn-link --config "$directory/config.json" --host "$host" || {
+        fail '无法生成 v2rayN 专用链接，请检查核心版本和节点地址。'
+        return 1
+    }
+    printf '复制整条专用链接，在 v2rayN 主窗口按 Ctrl+V 导入。两条链接均含凭据，请勿公开。\n'
 }
 show_node() {
     local input id

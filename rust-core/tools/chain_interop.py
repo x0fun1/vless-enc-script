@@ -181,10 +181,14 @@ def exercise(args, name, mux, certs, target, tls, udp):
                 config = mihomo_client(inbound["inbounds"][0], certs, socks, node, uid, keys["encryption"])
                 launch("mihomo", config, socks, args.mihomo)
             else:
-                # Use the actual exported JSON. Only the chain builder supplies the relay.
-                vless = json.loads(subprocess.check_output(
-                    [args.rust, "xray-outbound", "--config", directory / "server.json", "--host", HOST],
-                    creationflags=CREATE_FLAGS))
+                # Exercise the embedded outbound before v2rayN assigns the chain's dialer.
+                uri = subprocess.check_output(
+                    [args.rust, "v2rayn-link", "--config", directory / "server.json", "--host", HOST],
+                    creationflags=CREATE_FLAGS).strip()
+                assert uri.startswith(b"v2rayn://outbound/")
+                payload = uri.split(b"/")[-1]
+                profile = json.loads(base64.urlsafe_b64decode(payload + b"=" * (-len(payload) % 4)))
+                vless = profile["CustomOutboundObj"]
                 vless["streamSettings"]["sockopt"] = {"dialerProxy": "relay"}
                 if not mux:
                     vless.pop("mux", None)

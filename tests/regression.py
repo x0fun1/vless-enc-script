@@ -106,6 +106,8 @@ elif kind == "core":
         security = f"reality&sni={config.get('server_name', 'www.nvidia.com')}&pbk=key&sid=abcd&spx=%2Frandom" + ("&pqv=verify-key" if config.get("reality_mldsa65_seed") else "") if config["reality"] else "none"
         flow = "&flow=xtls-rprx-vision" if config.get("vision") else ""
         print(f"vless://{config['users'][0]}@{options['--host']}:{config['listen'].rsplit(':', 1)[1]}?encryption=key&security={security}&type=tcp{flow}")
+    elif command == "v2rayn-link":
+        print("v2rayn://outbound/" + config["users"][0])
     elif command == "xray-outbound":
         print(json.dumps({"protocol": "vless", "settings": {"address": options["--host"], "id": config["users"][0]}}))
     elif command == "check": print("configuration valid")
@@ -291,6 +293,22 @@ class ManagerTests(unittest.TestCase):
         self.assertNotIn("（实验性，X25519）", result.stdout)
         self.assertEqual(self.configs(), {})
         self.assertFalse(self.calls())
+
+    def test_create_and_show_both_links_without_rewriting_nodes(self):
+        for port in (18443, 18444):
+            output = self.run_menu(f"1\n1\n1\n{port}\n0\n").stdout
+            self.assertEqual(output.count("vless://"), 1)
+            self.assertEqual(output.count("v2rayn://outbound/"), 1)
+        before = self.configs()
+        first_read = len(self.calls())
+        ids = [json.loads(before[name])["users"][0] for name in sorted(before)]
+        self.assertEqual(len(ids), 2)
+        for selection, expected in (("1", ids[:1]), ("2", ids[1:]), ("", ids), ("0", [])):
+            output = self.run_menu(f"1\n2\n{selection}\n0\n").stdout
+            self.assertEqual(re.findall(r"^vless://([^@]+)@", output, re.M), expected)
+            self.assertEqual(re.findall(r"^v2rayn://outbound/(\S+)", output, re.M), expected)
+        self.assertEqual(before, self.configs())
+        self.assertTrue(all(c[0] == "is-active" for c in self.calls()[first_read:]))
 
     def test_xray_export_reads_selected_node_without_restarting_it(self):
         self.run_menu("1\n1\n1\n18443\n0\n", VENC_DEFAULT_HOST="example.com")

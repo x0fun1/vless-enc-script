@@ -221,6 +221,12 @@ v0.3.9 发布后核验发现，本地安装器的成功提示仍写死为 `0.3.7
 - `cargo build --locked --release --offline` 通过。Rust 单元测试 83 项通过，1 项默认忽略。部署和菜单回归 31 项通过。
 - TCP 测试使用临时目录与模拟命令，覆盖按需安装、回车确认、取消、维护与恢复、旧版状态和 CAKE 参数修复。Linux 发布流程另行验证实际软件包安装、systemd 单元和隔离网络中的 TCP 参数。
 
+## v0.3.19 发布前检查（Windows）
+
+- Windows release 二进制 SHA-256 为 `1328477078ada6404b060241ce7a719178030a0cf61aa8afbc179563a6577375`。Rust 测试 95 项通过，默认忽略缓存基准。格式、严格 Clippy、23 个模型、33 项部署菜单及 16 项 TCP 调优检查通过。CLI 与网络回归通过 26 项，Windows 跳过 Unix 文件权限检查。
+- 在隔离目录用 v0.3.16 创建普通及 REALITY + Vision + ML-DSA-65 节点，模拟系统服务和权限，迁移后从菜单 1 → 2 读取两条链接。通用链接保持原值。用本机 v2rayN 7.25.6 的 ServiceLib 调用 `InnerFmt.Resolve`，验证域名、IPv4、IPv6 共 6 组专用链接。结果均为 Xray 自定义出站，与 `xray-outbound` 导出逐字段一致，并通过 Xray 26.11.9 和 26.12.22 的配置检查。另验证模拟升级和故障回滚。未操作客户端图形界面、Shadowrocket 或生产服务器。
+- 本轮链式回归使用专用链接内的 `CustomOutboundObj`，添加前置路由后分别测试两版 Xray。11 种前置路径分别开关 Mux 共 44 组，另测 SS 前置配合 REALITY + Vision + ML-DSA-65 共 4 组。开启 Mux 时 128 路并发 TCP 共用一条到落地的连接。另通过 Mihomo 关闭 SMUX 的 4 组测试及 Xray 26.11.9 的 15 组普通互通、2 组 REALITY + Vision + ML-DSA-65 快速测试。
+
 ## v0.3.18 发布前检查（Windows）
 
 - Windows release 二进制 SHA-256 为 `b31f074af7eebc6a6fed0b135fd5fe4ae03e1d179797e9d8f93509b44d8f7117`。Rust 测试 95 项通过，默认忽略缓存基准。格式、严格 Clippy、23 个模型、32 项部署菜单及 16 项 TCP 调优检查通过。CLI 与网络回归通过 26 项，Windows 跳过 Unix 文件权限检查。

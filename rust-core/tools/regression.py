@@ -176,6 +176,17 @@ class Regression(unittest.TestCase):
                 return subprocess.check_output([RUST, command, "--config", path, "--host", host, *extra],
                                                creationflags=CREATE_FLAGS)
 
+            def check_v2rayn(host, expected):
+                uri = run("v2rayn-link", host).decode("ascii").strip()
+                self.assertRegex(uri, r"^v2rayn://outbound/[A-Za-z0-9_-]+$")
+                payload = uri.split("/")[-1]
+                profile = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+                self.assertEqual(profile, {
+                    "ConfigVersion": 4, "ConfigType": 13, "CoreType": 2,
+                    "Remarks": f"VLESS-ENC Mux · {expected['settings']['port']}",
+                    "CustomOutboundObj": expected,
+                })
+
             for options in ([], ["--reality", "--vision", "--mldsa65"]):
                 path.unlink(missing_ok=True)
                 link = run("init", "example.com", *options)
@@ -197,8 +208,11 @@ class Regression(unittest.TestCase):
                         "spiderX": query["spx"][0], "mldsa65Verify": query["pqv"][0]}
                 self.assertEqual(outbound["settings"], settings)
                 self.assertEqual(outbound["streamSettings"], stream)
+                check_v2rayn("example.com", outbound)
                 for host in ("::1", "[::1]"):
-                    self.assertEqual(json.loads(run("xray-outbound", host))["settings"]["address"], "::1")
+                    ipv6 = json.loads(run("xray-outbound", host))
+                    self.assertEqual(ipv6["settings"]["address"], "::1")
+                    check_v2rayn(host, ipv6)
                 self.assertEqual(run("link", "example.com"), link)
                 self.assertEqual(path.read_bytes(), original)
                 for limit in (64, 256):
@@ -208,6 +222,7 @@ class Regression(unittest.TestCase):
                     result = json.loads(run("xray-outbound", "example.com"))
                     self.assertEqual(result["settings"]["multiplex"]["maxInnerConns"], min(limit, 128))
                     self.assertEqual("mux" in result, limit >= 128)
+                    check_v2rayn("example.com", result)
 
     def test_mux_default_migration_preserves_links_and_custom_limits(self):
         with tempfile.TemporaryDirectory() as directory:
