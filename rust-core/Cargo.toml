@@ -1,10 +1,10 @@
 [package]
 name = "vless-rust"
-version = "0.3.19"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.89"
 license = "GPL-3.0-or-later"
-description = "Independent VLESS Encryption and experimental REALITY server, wire reference Xray-core v26.11.9"
+description = "Independent VLESS Encryption, XHTTP packet-up and experimental REALITY server, reference Xray-core v26.12.31"
 
 [dependencies]
 anyhow = "=1.0.104"
@@ -12,14 +12,18 @@ aes-gcm = "=0.10.3"
 base64 = "=0.22.1"
 blake3 = { version = "=1.8.7", features = ["zeroize"] }
 ctr = "=0.9.2"
+http-body-util = "=0.1.5"
+hyper = { version = "=1.13.0", features = ["http1", "server"] }
+hyper-util = { version = "=0.1.21", features = ["tokio"] }
 ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 ml-kem = { version = "=0.3.4", features = ["getrandom", "zeroize"] }
+percent-encoding = "=2.3.2"
 rustls-native-certs = "=0.8.4"
 rand = "=0.8.8"
 ring = "=0.17.14"
 rustls = { version = "=0.23.46", default-features = false, features = ["std", "ring"] }
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 socket2 = { version = "=0.6.5", features = ["all"] }
 subtle = "=2.6.1"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "signal", "macros"] }

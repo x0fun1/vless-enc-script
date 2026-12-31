@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 umask 077
 
-VENC_VERSION="0.3.19"
+VENC_VERSION="0.4.0"
 
 # VENC_ROOT is useful for isolated regression tests; production defaults to /.
 PREFIX=${VENC_ROOT:-}
@@ -62,12 +62,14 @@ node_link() {
     "$CORE" link --config "$directory/config.json" --host "$host"
 }
 node_port() {
-    local directory link
+    local directory listen port
     directory=$(node_dir "$1") || return 1
-    # Port reservation must not depend on a saved public host. Legacy nodes
-    # without public-host still occupy their configured listener port.
-    link=$("$CORE" link --config "$directory/config.json" --host 127.0.0.1) || return 1
-    link_port "$link"
+    # A CDN URL says nothing about the actual listener. Also works for
+    # stopped or legacy nodes with no saved public-host.
+    listen=$("$CORE" listen --config "$directory/config.json") || return 1
+    port=${listen##*:}
+    [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && ((port <= 65535)) || return 1
+    printf '%s\n' "$port"
 }
 link_port() { local endpoint=${1#*@}; endpoint=${endpoint%%\?*}; printf '%s\n' "${endpoint##*:}"; }
 list_nodes() {
@@ -78,6 +80,11 @@ list_nodes() {
         i=$((i + 1)); port='?'; type='未知'
         if link=$(node_link "$id" 2>/dev/null); then
             port=$(link_port "$link"); type='VLESS+ENC'
+            if [[ "$link" == *'type=xhttp&'* ]]; then
+                port=$(node_port "$id") || port='?'
+                type+=' + XHTTP packet-up（回源）'
+                if [[ "$link" == *'&ech='* ]]; then type+=' + ECH'; fi
+            fi
             if [[ "$link" == *'security=reality&'* ]]; then type+=' + Reality'; fi
             if [[ "$link" == *'flow=xtls-rprx-vision'* ]]; then type+=' + Vision'; fi
             if [[ "$link" == *'pqv='* ]]; then type+=' + ML-DSA-65'; fi
@@ -141,23 +148,87 @@ show_xray_outbound() {
     directory=$(node_dir "$SELECTED") || return 1
     host=$(<"$directory/public-host") || { fail '节点缺少公网地址。'; return 1; }
     outbound=$("$CORE" xray-outbound --config "$directory/config.json" --host "$host") || return 1
+    if [[ "$host" == change-me.invalid ]]; then
+        printf '当前地址是占位域名。请用 1 → 5 指定已发布域名，或在客户端替换地址、SNI 和 Host。\n'
+    fi
     printf '\n仅复制下方 JSON，保存为私密的 .json 文件。含节点凭据，请勿公开。\n'
     printf '在 v2rayN 添加自定义出站，选择 Xray，导入文件并将它设为链式代理的落地节点。\n%s\n' "$outbound"
 }
 show_node_info() {
-    local id=$1 link port uuid host directory
+    local id=$1 link port uuid host directory listen
+    shift
     directory=$(node_dir "$id") || return 1
-    link=$(node_link "$id") || return 1
+    if (($#)); then host=$1; shift; else host=$(<"$directory/public-host") || return 1; fi
+    link=$("$CORE" link --config "$directory/config.json" --host "$host" "$@") || return 1
     port=$(link_port "$link"); uuid=${link#vless://}; uuid=${uuid%%@*}
-    host=$(<"$directory/public-host") || return 1
     printf '\n节点: %s\n地址: %s\n端口: %s/TCP\nUUID: %s\n服务: %s\n' "$id" "$host" "$port" "$uuid" "$(node_service "$id")"
-    printf '\n通用节点链接（Shadowrocket 等）\n%s\n' "$link"
-    printf '\nv2rayN 专用链接（Xray Mux，默认 128 路）\n'
-    "$CORE" v2rayn-link --config "$directory/config.json" --host "$host" || {
+    if [[ "$link" == *'type=xhttp&'* ]]; then
+        listen=$("$CORE" listen --config "$directory/config.json") || return 1
+        printf 'Cloudflare Tunnel 回源服务: http://%s\n' "$listen"
+        printf '同机 cloudflared 选择 HTTP，填写上面的回源地址，保留完整路径。无需对公网放行回源端口。\n'
+        printf '客户端使用已发布域名作为 SNI 和 Host，地址可换为 CDN IP。保留 packet-up、路径和 ENC。\n'
+        if [[ "$link" == *'change-me.invalid'* ]]; then
+            printf '当前链接含占位域名。请在客户端替换地址、SNI、Host，或用 1 → 5 重新导出。\n'
+        fi
+        if [[ "$link" == *'&ech='* ]]; then
+            printf '已配置 ECH，请确认客户端支持且域名的 HTTPS 记录提供 ECH。\n'
+        else
+            printf '此链接未启用 ECH，TLS SNI 可见。\n'
+        fi
+        printf '\n通用节点链接（请核对客户端支持 ENC、XHTTP 及链接中的 TLS 选项）\n%s\n' "$link"
+        printf '\nv2rayN 专用链接（XHTTP XMUX 单连接，请勿再开 TCP Mux）\n'
+    else
+        printf '\n通用节点链接（Shadowrocket 等）\n%s\n' "$link"
+        printf '\nv2rayN 专用链接（Xray Mux，默认 128 路）\n'
+    fi
+    "$CORE" v2rayn-link --config "$directory/config.json" --host "$host" "$@" || {
         fail '无法生成 v2rayN 专用链接，请检查核心版本和节点地址。'
         return 1
     }
     printf '复制整条专用链接，在 v2rayN 主窗口按 Ctrl+V 导入。两条链接均含凭据，请勿公开。\n'
+}
+choose_fingerprint() {
+    local transport=$1 choice
+    local -n selected_options=$2
+    if [[ "$transport" == xhttp ]]; then
+        printf '1. Chrome + ECH（默认）\n2. Firefox + ECH\n3. Safari（关闭 ECH，SNI 可见）\n'
+    else
+        printf '1. Chrome（默认）\n2. Firefox\n3. Safari\n'
+    fi
+    read_prompt '客户端浏览器指纹 [1]: ' choice || return 1
+    case "${choice:-1}" in
+        1) selected_options+=(--fingerprint chrome) ;;
+        2) selected_options+=(--fingerprint firefox) ;;
+        3) selected_options+=(--fingerprint safari) ;;
+        *) fail '无效的浏览器选项。'; return 1 ;;
+    esac
+    if [[ "$transport" == xhttp ]]; then
+        if [[ "$choice" == 3 ]]; then selected_options+=(--no-ech); else selected_options+=(--ech); fi
+    fi
+}
+export_client() {
+    local directory host link name address
+    local -a options=()
+    select_node || return 0
+    directory=$(node_dir "$SELECTED") || return 1
+    host=$(<"$directory/public-host") || return 1
+    link=$(node_link "$SELECTED") || return 1
+    if [[ "$link" == *'type=xhttp&'* ]]; then
+        read_prompt "Cloudflare 已发布域名（SNI 和 Host）[$host]: " name || return 1
+        name=${name:-$host}
+        read_prompt "客户端连接地址（域名或 CDN IP）[$name]: " address || return 1
+        host=${address:-$name}
+        options+=(--server-name "$name")
+        choose_fingerprint xhttp options || return 1
+    elif [[ "$link" == *'security=reality&'* ]]; then
+        choose_fingerprint reality options || return 1
+    else
+        fail '原生 ENC 无外层 TLS 浏览器指纹，请用 1 → 2 查看链接。'; return 1
+    fi
+    printf '本次导出不修改节点或已保存的链接。\n'
+    show_node_info "$SELECTED" "$host" "${options[@]}" || return 1
+    printf '\nXray 出站 JSON（含凭据，请勿公开）\n'
+    "$CORE" xray-outbound --config "$directory/config.json" --host "$host" "${options[@]}"
 }
 show_node() {
     local input id
@@ -184,7 +255,7 @@ create_node() {
     local -a options=()
     [[ -x "$CORE" && -f "$TEMPLATE" ]] || { fail '请先运行安装脚本安装核心及多节点服务模板。'; return 1; }
     capabilities=$("$CORE" capabilities) || { fail '无法读取核心功能列表。'; return 1; }
-    printf '\n1. VLESS + Encryption（ML-KEM-768 + X25519）\n2. VLESS + Encryption + Reality + XTLS Vision（实验性，ML-KEM-768 + X25519）\n0. 返回\n'
+    printf '\n1. VLESS + Encryption（ML-KEM-768 + X25519）\n2. VLESS + Encryption + Reality + XTLS Vision（实验性，ML-KEM-768 + X25519）\n3. VLESS + Encryption + XHTTP packet-up（Cloudflare Tunnel + CDN + ECH）\n0. 返回\n'
     read_prompt '请选择节点类型 [1]: ' type || return 1
     type=${type:-1}
     case "$type" in
@@ -194,6 +265,11 @@ create_node() {
             [[ "$capabilities" == *reality-experimental* && "$capabilities" == *xtls-vision* ]] || { fail '当前核心不支持 Reality + Vision，请先更新核心。'; return 1; }
             options+=(--reality --vision)
             ;;
+        3)
+            [[ "$capabilities" == *xhttp-packet-up* ]] || { fail '当前核心不支持 XHTTP，请先更新核心。'; return 1; }
+            options+=(--xhttp --listen-host 127.0.0.1)
+            printf '仅监听本机，以下端口供同机 Cloudflare Tunnel 回源。客户端使用 443。\n'
+            ;;
         *) fail '无效的节点类型。'; return 1 ;;
     esac
     read_prompt "TCP 端口 [${VENC_DEFAULT_PORT:-回车随机 10000-60000}]: " input || return 1
@@ -202,10 +278,16 @@ create_node() {
     [[ "$port" =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || { fail '端口必须是 1–65535。'; return 1; }
     port=$((10#$port))
     port_available "$port" || { fail "端口 $port 已被服务占用或已分配给其他节点（包括已停止节点）。"; return 1; }
-    host=$(public_host) || host=''
-    if [[ -z "$host" ]]; then
-        read_prompt '无法检测公网 IP，请输入公网 IP/域名: ' host || return 1
-        [[ "$host" =~ ^[A-Za-z0-9.:-]+$ ]] || { fail '无效的公网地址。'; return 1; }
+    if [[ "$type" == 3 ]]; then
+        read_prompt 'Cloudflare 已发布域名 [回车留给客户端填写]: ' host || return 1
+        host=${host:-change-me.invalid}
+        choose_fingerprint xhttp options || return 1
+    else
+        host=$(public_host) || host=''
+        if [[ -z "$host" ]]; then
+            read_prompt '无法检测公网 IP，请输入公网 IP/域名: ' host || return 1
+            [[ "$host" =~ ^[A-Za-z0-9.:-]+$ ]] || { fail '无效的公网地址。'; return 1; }
+        fi
     fi
     if [[ "$type" == 2 ]]; then
         read_prompt 'REALITY SNI [www.nvidia.com]: ' name || return 1
@@ -241,8 +323,12 @@ create_node() {
         else fail "停止失败，保留 $directory 以便恢复。"; fi
         return 1
     fi
-    [[ -f "$HOST_FILE" ]] || save_private_file "$HOST_FILE" "$host" || true
-    printf '\n节点已创建，旧节点未修改。请放行 %s/TCP。\n配置: %s/config.json\n链接: %s/link.txt\n' "$port" "$directory" "$directory"
+    printf '\n节点已创建，旧节点未修改。'
+    if [[ "$type" != 3 ]]; then
+        [[ -f "$HOST_FILE" ]] || save_private_file "$HOST_FILE" "$host" || true
+        printf '请放行 %s/TCP。' "$port"
+    fi
+    printf '\n配置: %s/config.json\n链接: %s/link.txt\n' "$directory" "$directory"
     show_node_info "$id"
 }
 rollback_migration() {
@@ -284,7 +370,7 @@ migrate_legacy_node() {
     link=$("$CORE" link --config "$CONFIG" --host "$host") || return 1
     uuid=${link#vless://}; uuid=${uuid%%@*}; id=node-${uuid//-/}
     [[ "$id" =~ ^node-[0-9a-f]{32}$ ]] || { fail '无法从旧节点链接中识别 UUID，未执行迁移。'; return 1; }
-    port=$(link_port "$link")
+    port=$(node_port legacy) || return 1
     [[ "$port" =~ ^[0-9]{1,5}$ ]] || { fail '无法读取旧节点端口，未执行迁移。'; return 1; }
     destination=$NODES_DIR/$id; service=$(node_service "$id")
     [[ ! -e "$destination" && ! -L "$destination" ]] || { fail "目标节点目录已存在：$destination；未覆盖任何文件。"; return 1; }
@@ -493,7 +579,7 @@ main() {
     if [[ ! -t 0 && -t 1 && -r /dev/tty ]]; then exec </dev/tty; fi
     while true; do
         case "$section" in
-            1) printf '\n节点管理\n1. 创建节点\n2. 查看节点信息和链接\n3. 删除指定节点\n4. 导出 Xray Mux 出站（v2rayN）\n' ;;
+            1) printf '\n节点管理\n1. 创建节点\n2. 查看节点信息和链接\n3. 删除指定节点\n4. 导出 Xray 出站（v2rayN）\n5. 自定义客户端域名和浏览器指纹并导出\n' ;;
             2) printf '\n服务与日志\n1. 查看节点状态\n2. 查看节点日志\n3. 启动指定节点\n4. 停止指定节点\n5. 重启所有运行中的节点\n' ;;
             3) printf '\n系统维护\n1. 更新脚本并迁移旧版节点\n2. 设置 IPv4 优先（保留 IPv6）\n3. TCP 测速与调优\n4. 卸载核心和全部节点\n' ;;
             '')
@@ -511,6 +597,7 @@ main() {
             1/2) show_node || true ;;
             1/3) delete_node || true ;;
             1/4) show_xray_outbound || true ;;
+            1/5) export_client || true ;;
             2/1) manage_service status || true ;;
             2/2) manage_service logs || true ;;
             2/3) manage_service start || true ;;

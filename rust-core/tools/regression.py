@@ -2,6 +2,7 @@
 import base64
 import contextlib
 import concurrent.futures
+import http.client
 import json
 import os
 import pathlib
@@ -28,7 +29,9 @@ class Regression(unittest.TestCase):
         return {"listen": f"127.0.0.1:{node}", "users": [str(uuid.uuid4())], "decryption": self.keys["decryption"], "limits": limits}
 
     def test_invalid_configuration_is_rejected(self):
-        for change in ({"limits": {"max_connections": 0}}, {"limits": {"keepalive_idle_secs": 0}}, {"decryption": "none"}, {"reality": {}}, {"users": []}):
+        for change in ({"limits": {"max_connections": 0}}, {"limits": {"keepalive_idle_secs": 0}},
+                       {"limits": {"mux_keepalive_secs": 86401}}, {"limits": {"mux_queue_timeout_secs": 0}},
+                       {"decryption": "none"}, {"reality": {}}, {"users": []}):
             with self.subTest(change=change), tempfile.TemporaryDirectory() as directory:
                 path = pathlib.Path(directory) / "config.json"
                 value = self.config(443)
@@ -223,6 +226,210 @@ class Regression(unittest.TestCase):
                     self.assertEqual(result["settings"]["multiplex"]["maxInnerConns"], min(limit, 128))
                     self.assertEqual("mux" in result, limit >= 128)
                     check_v2rayn("example.com", result)
+
+    def test_xhttp_origin_and_client_exports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "config.json"
+
+            def run(command, *args):
+                return subprocess.check_output([RUST, command, "--config", path, *args],
+                                               text=True, creationflags=CREATE_FLAGS).strip()
+
+            placeholder = urllib.parse.urlsplit(run("init", "--xhttp"))
+            self.assertEqual((placeholder.hostname, placeholder.port), ("change-me.invalid", 443))
+            config = json.loads(path.read_bytes())
+            self.assertEqual(run("listen"), config["listen"])
+            self.assertTrue(config["listen"].startswith("127.0.0.1:"))
+            self.assertIn(int(config["listen"].split(":")[1]), range(10000, 60001))
+            self.assertRegex(config["xhttp"]["path"], r"^/[0-9a-f]{32}$")
+            self.assertFalse(config["limits"]["allow_private_destinations"])
+            self.assertEqual(config["limits"]["mux_keepalive_secs"], 15)
+            self.assertEqual(config["limits"]["mux_queue_timeout_secs"], 2)
+            path.unlink()
+            domain = "edge.example.com"
+            link = run("init", "--xhttp", "--port", "25432", "--host", domain, "--path", "/a/b_1/")
+            self.assertEqual(run("listen"), "127.0.0.1:25432")
+            parsed = urllib.parse.urlsplit(link)
+            self.assertEqual((parsed.hostname, parsed.port), (domain, 443))
+            query = urllib.parse.parse_qs(parsed.query, strict_parsing=True)
+            extra = {"xmux": {"maxConnections": 1, "hKeepAlivePeriod": 15,
+                              "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000"}}
+            self.assertEqual(json.loads(query.pop("extra")[0]), extra)
+            encryption = query.pop("encryption")[0]
+            self.assertTrue(encryption.startswith("mlkem768x25519plus.native."))
+            self.assertEqual(query, {"security": ["tls"], "sni": [domain], "fp": ["chrome"],
+                                     "alpn": ["h2"], "ech": ["https://1.1.1.1/dns-query"], "host": [domain],
+                                     "type": ["xhttp"], "mode": ["packet-up"], "path": ["/a/b_1/"]})
+            original = path.read_bytes()
+            config = json.loads(original)
+            self.assertEqual([parsed.username], config["users"])
+            self.assertNotIn(domain.encode(), original)
+            options = ("--host", "[2001:db8::5]", "--server-name", domain, "--edge-port", "8443",
+                       "--fingerprint", "firefox")
+            alt = urllib.parse.urlsplit(run("link", *options))
+            self.assertEqual((alt.hostname, alt.port), ("2001:db8::5", 8443))
+            self.assertEqual(urllib.parse.parse_qs(alt.query)["fp"], ["firefox"])
+            outbound = json.loads(run("xray-outbound", *options))
+            self.assertEqual(outbound, {
+                "protocol": "vless", "settings": {"address": alt.hostname, "port": alt.port,
+                                                  "id": parsed.username, "encryption": encryption},
+                "streamSettings": {"network": "xhttp", "security": "tls",
+                                   "tlsSettings": {"serverName": domain, "alpn": ["h2"], "fingerprint": "firefox",
+                                                   "echConfigList": query["ech"][0]},
+                                   "xhttpSettings": {"host": domain, "path": "/a/b_1/", "mode": "packet-up",
+                                                     "extra": extra}}})
+            uri = run("v2rayn-link", *options)
+            self.assertTrue(uri.startswith("v2rayn://outbound/"))
+            data = uri.split("/")[-1]
+            profile = json.loads(base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)))
+            self.assertEqual(profile["CustomOutboundObj"], outbound)
+            self.assertNotIn("25432", profile["Remarks"])
+            for export in (link, json.dumps(profile)):
+                self.assertNotIn(config["decryption"].split(".")[-1], export)
+            safari = ("--host", domain, "--fingerprint", "safari", "--no-ech")
+            tls = json.loads(run("xray-outbound", *safari))["streamSettings"]["tlsSettings"]
+            self.assertEqual(tls, {"serverName": domain, "fingerprint": "safari", "alpn": ["h2"]})
+            self.assertNotIn("ech", urllib.parse.parse_qs(urllib.parse.urlsplit(run("link", *safari)).query))
+            self.assertEqual(path.read_bytes(), original)
+            run("configure", *safari, "--port", "21543")
+            edited = json.loads(path.read_bytes())
+            self.assertEqual(edited["xhttp"], {"path": "/a/b_1/", "no_ech": True})
+            self.assertEqual(edited["decryption"], config["decryption"])
+            self.assertEqual(run("listen"), "127.0.0.1:21543")
+            run("configure", "--host", domain, "--rekey", "--fingerprint", "chrome", "--ech")
+            updated = json.loads(path.read_bytes())
+            self.assertEqual(updated["xhttp"], config["xhttp"])
+            self.assertEqual(updated["users"], config["users"])
+            self.assertNotEqual(updated["decryption"], config["decryption"])
+
+    def test_xhttp_invalid_options_never_write(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "config.json"
+
+            def reject(command, *args):
+                with self.subTest(command=command, args=args):
+                    result = subprocess.run([RUST, command, "--config", path, *args],
+                                            capture_output=True, creationflags=CREATE_FLAGS)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(result.stdout)
+
+            for route in ("", "relative", "/a/../b", "//", "/a//b", "/?q=x", "/%2f", "/#", "/" + "x" * 256):
+                reject("init", "--xhttp", "--path", route)
+            for flags in (["--reality"], ["--vision"], ["--target", "example.com:443"], ["--mldsa65"],
+                          ["--host", "192.0.2.1"], ["--host", "bad..name"], ["--fingerprint", "safari"],
+                          ["--ech", "--no-ech"], ["--fingerprint", "unknown"]):
+                reject("init", "--xhttp", *flags)
+            for flags in (["--path", "/test"], ["--fingerprint", "chrome"], ["--no-ech"]):
+                reject("init", "--host", "example.com", *flags)
+            self.assertFalse(path.exists())
+            subprocess.check_output([RUST, "init", "--config", path, "--xhttp"], creationflags=CREATE_FLAGS)
+            before = path.read_bytes()
+            for flags in (["--server-name", "invalid&fp=other"], ["--server-name", "127.0.0.1"],
+                          ["--fingerprint", "safari"], ["--edge-port", "0"], ["--edge-port", "65536"]):
+                reject("link", "--host", "example.com", *flags)
+            reject("configure", "--host", "example.com", "--vision")
+            reject("configure", "--host", "example.com", "--fingerprint", "safari", "--ech")
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_xhttp_http1_origin_session_limits_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            node = port()
+            path = pathlib.Path(directory) / "config.json"
+            config = self.config(node, max_connections=1, max_handshakes=1, handshake_timeout_secs=10)
+            config["xhttp"] = {"path": "/test/"}
+            path.write_text(json.dumps(config))
+            server = stack.enter_context(process(RUST, path, path.with_suffix(".log")))
+            wait_port(node, server)
+            padding = "?x_padding=" + "X" * 100
+            headers = {"Referer": "https://edge.example.com/test/" + padding}
+            first, second = ("/test/" + str(uuid.uuid4()) for _ in range(2))
+
+            @contextlib.contextmanager
+            def request(method, uri, body=None, fields=headers):
+                conn = http.client.HTTPConnection("127.0.0.1", node, timeout=3)
+                try:
+                    conn.request(method, uri, body=body, headers=fields)
+                    with conn.getresponse() as reply:
+                        self.assertEqual(reply.getheader("cache-control"), "no-store")
+                        if reply.status == 200:
+                            self.assertIn(len(reply.getheader("x-padding")), range(100, 1001))
+                        yield reply
+                finally:
+                    conn.close()
+
+            for method, uri, body, fields, status in (
+                ("GET", first, None, {}, 404), ("GET", first + "/0", None, headers, 404),
+                ("PUT", first, None, headers, 404), ("GET", "/wrong" + first, None, headers, 404),
+                ("GET", first, b"x", headers, 400), ("POST", first + "/0", b"", headers, 400),
+                ("POST", first + "/0", None, {**headers, "Content-Length": "1000001"}, 413),
+                ("POST", first + "/0", iter([b"x" * 1_000_000, b"x"]), headers, 413),
+                ("POST", second + "/0", b"", headers, 400),
+                # Cloudflare can reorder the first POST and the streaming GET.
+                ("POST", first + "/1", iter([b"late", b" data"]), headers, 200),
+                ("GET", second, None, headers, 429),
+            ):
+                with self.subTest(method=method, uri=uri, expected=status), request(method, uri, body, fields) as reply:
+                    self.assertEqual(reply.status, status)
+            with request("GET", first + padding, fields={}) as get:
+                self.assertEqual(get.status, 200)
+                self.assertEqual(get.getheader("content-type"), "text/event-stream")
+                self.assertEqual(get.getheader("x-accel-buffering"), "no")
+                with request("GET", first) as duplicate:
+                    self.assertEqual(duplicate.status, 403)
+                with request("POST", second + "/0", b"x") as excess:
+                    self.assertEqual(excess.status, 429)
+                # A full logical session table must still accept its own uploads.
+                with request("POST", first + "/0", b"x") as upload:
+                    self.assertEqual(upload.status, 200)
+            # Cancelling the GET must return the slot well before the handshake deadline.
+            deadline = time.monotonic() + 2
+            while True:
+                with request("GET", second) as fresh:
+                    if fresh.status == 200:
+                        with request("POST", first + "/2", b"late retry") as retry:
+                            self.assertEqual(retry.status, 410)
+                        break
+                    self.assertEqual(fresh.status, 429)
+                self.assertLess(time.monotonic(), deadline, "abandoned XHTTP session was not released")
+                time.sleep(0.02)
+            self.assertIsNone(server.poll())
+
+    def test_xhttp_full_queue_delays_only_its_own_request_body(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
+            node = port()
+            path = pathlib.Path(directory) / "config.json"
+            config = self.config(node, max_connections=2, max_handshakes=1, handshake_timeout_secs=10)
+            config["xhttp"] = {"path": "/"}
+            path.write_text(json.dumps(config))
+            server = stack.enter_context(process(RUST, path, path.with_suffix(".log")))
+            wait_port(node, server)
+            padding = "?x_padding=" + "X" * 100
+            first, second = ("/" + str(uuid.uuid4()) for _ in range(2))
+            client = http.client.HTTPConnection("127.0.0.1", node, timeout=3)
+            stack.callback(client.close)
+
+            def upload(uri):
+                client.request("POST", uri + padding, b"x")
+                with client.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    response.read()
+
+            for seq in range(30):
+                upload(first + "/" + str(seq))
+            pending = stack.enter_context(socket.create_connection(("127.0.0.1", node), timeout=3))
+            pending.sendall((f"POST {first}/30{padding} HTTP/1.1\r\nHost: example.com\r\n"
+                             "Expect: 100-continue\r\nContent-Length: 1000000\r\n\r\n").encode("ascii"))
+            pending.settimeout(0.25)
+            # hyper sends 100 Continue only when the handler polls the body.
+            with self.assertRaises(socket.timeout):
+                pending.recv(1)
+            upload(second + "/0")
+            client.request("GET", first + padding)
+            with client.getresponse() as get:
+                self.assertEqual(get.status, 200)
+                pending.settimeout(3)
+                prefix = b"HTTP/1.1 100 Continue"
+                self.assertEqual(exact(pending, len(prefix)), prefix)
 
     def test_mux_default_migration_preserves_links_and_custom_limits(self):
         with tempfile.TemporaryDirectory() as directory:

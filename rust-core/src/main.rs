@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod blake3_reference;
+mod client;
 mod config;
 mod crypto;
 mod destination;
@@ -10,15 +11,17 @@ mod mux;
 mod reality;
 mod record;
 mod vision;
+mod xhttp;
 
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use config::{Config, EncryptionConfig, Limits};
+use client::Client;
+use config::{Config, EncryptionConfig, Fingerprint, Limits};
 use ml_kem::{
     MlKem768,
     kem::{KeyExport, KeyInit},
 };
-use rand::{RngCore, rngs::OsRng};
+use rand::{Rng, RngCore, rngs::OsRng};
 use std::{
     env,
     fs::{self, OpenOptions},
@@ -40,7 +43,7 @@ use tokio::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const REFERENCE: &str = "Xray-core v26.11.9";
+const REFERENCE: &str = "Xray-core v26.12.31";
 
 fn public_key(private: &[u8]) -> Result<Vec<u8>> {
     Ok(
@@ -49,134 +52,6 @@ fn public_key(private: &[u8]) -> Result<Vec<u8>> {
             .to_bytes()
             .to_vec(),
     )
-}
-
-fn client_encryption(config: &Config, host: &str) -> Result<String> {
-    ensure!(
-        !host.is_empty()
-            && host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c)),
-        "invalid subscription host"
-    );
-    let parsed = EncryptionConfig::parse(&config.decryption)?;
-    let appearance = match parsed.appearance {
-        config::Appearance::Native => "native",
-        config::Appearance::XorPub => "xorpub",
-        config::Appearance::Random => "random",
-    };
-    let mut encryption = format!(
-        "mlkem768x25519plus.{appearance}.{}",
-        if parsed.lifetime == 0 { "1rtt" } else { "0rtt" }
-    );
-    for key in &parsed.keys {
-        encryption.push('.');
-        encryption.push_str(&URL_SAFE_NO_PAD.encode(public_key(key)?));
-    }
-    Ok(encryption)
-}
-
-// A single outbound lets v2rayN supply its own chain tag and dialerProxy.
-// Only public client parameters belong here. Never serialize the server config.
-fn xray_outbound(config: &Config, host: &str) -> Result<serde_json::Value> {
-    use serde_json::json;
-    let encryption = client_encryption(config, host)?;
-    let address = host
-        .strip_prefix('[')
-        .and_then(|v| v.strip_suffix(']'))
-        .unwrap_or(host);
-    if host.contains(['[', ']', ':']) {
-        address
-            .parse::<std::net::Ipv6Addr>()
-            .context("invalid IPv6 host")?;
-    }
-    let streams = config
-        .limits
-        .max_mux_streams
-        .min(config::DEFAULT_MUX_STREAMS);
-    let mut outbound = json!({
-        "protocol": "vless",
-        "settings": {
-            "address": address,
-            "port": config.listen.port(),
-            "id": config.users.first().context("missing user UUID")?.to_string(),
-            "encryption": encryption,
-            "multiplex": {"maxInnerConns": streams}
-        },
-        "streamSettings": {"network": "tcp", "security": "none"}
-    });
-    // 26.11.9 rounds positive concurrency <= 128 up to 128. For a lower
-    // server limit, only enable the newer pool, which honors smaller caps.
-    if streams == config::DEFAULT_MUX_STREAMS {
-        outbound["mux"] = json!({"enabled": true, "concurrency": streams});
-    }
-    if config.vision {
-        outbound["settings"]["flow"] = json!("xtls-rprx-vision");
-    }
-    if let Some(reality) = &config.reality {
-        let mut settings = json!({
-            "serverName": reality.server_name,
-            "fingerprint": "chrome",
-            "publicKey": reality.public_key()?,
-            "shortId": reality.short_id,
-            "spiderX": reality.spider_x
-        });
-        if let Some(key) = reality.mldsa65_public_key()? {
-            settings["mldsa65Verify"] = json!(URL_SAFE_NO_PAD.encode(key));
-        }
-        outbound["streamSettings"]["security"] = json!("reality");
-        outbound["streamSettings"]["realitySettings"] = settings;
-    }
-    Ok(outbound)
-}
-
-// v2rayN 7.25.6 InnerFmt uses unpadded base64url and numeric profile enums.
-// Embed only the client outbound. The importing client assigns its own IDs.
-fn v2rayn_link(outbound: serde_json::Value, port: u16) -> Result<String> {
-    let profile = serde_json::json!({
-        "ConfigVersion": 4,
-        "ConfigType": 13, // EConfigType.Outbound
-        "CoreType": 2, // ECoreType.Xray
-        "Remarks": format!("VLESS-ENC Mux · {port}"),
-        "CustomOutboundObj": outbound,
-    });
-    let encoded = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&profile)?);
-    Ok(format!("v2rayn://outbound/{encoded}"))
-}
-
-fn subscription(config: &Config, host: &str) -> Result<String> {
-    let encryption = client_encryption(config, host)?;
-    let host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]")
-    } else {
-        host.to_owned()
-    };
-    let uuid = config.users.first().context("missing user UUID")?;
-    let security = if let Some(reality) = &config.reality {
-        let verify = reality
-            .mldsa65_public_key()?
-            .map(|key| format!("&pqv={}", URL_SAFE_NO_PAD.encode(key)))
-            .unwrap_or_default();
-        format!(
-            "reality&sni={}&fp=chrome&pbk={}&sid={}&spx=%2F{}{verify}",
-            reality.server_name,
-            reality.public_key()?,
-            reality.short_id,
-            &reality.spider_x[1..]
-        )
-    } else {
-        "none".to_owned()
-    };
-    let flow = if config.vision {
-        "&flow=xtls-rprx-vision"
-    } else {
-        ""
-    };
-    Ok(format!(
-        "vless://{uuid}@{host}:{}?encryption={encryption}&security={security}&type=tcp{flow}#VLESS-Rust-{}",
-        config.listen.port(),
-        config.listen.port()
-    ))
 }
 
 fn keypair(appearance: &str) -> Result<(String, String)> {
@@ -493,6 +368,8 @@ fn import_xray_config(
         decryption: Zeroizing::new(original_decryption.to_owned()),
         vision: imported_flow.unwrap_or(default_flow) == "xtls-rprx-vision",
         reality: None,
+        xhttp: None,
+        fingerprint: Fingerprint::default(),
         limits: Limits::default(),
         log_connections: false,
     };
@@ -525,53 +402,63 @@ struct Node {
     retries: AtomicU64,
 }
 
+enum Inbound {
+    Tcp(TcpStream),
+    Xhttp(tokio::io::DuplexStream),
+}
+
 impl Node {
     async fn negotiate(
         &self,
-        socket: TcpStream,
+        inbound: Inbound,
         id: u64,
     ) -> Result<Option<(record::Reader, record::Writer, bool)>> {
-        let result = if let Some(reality) = &self.reality {
-            let Some(socket) = reality
-                .accept(socket, self.config.log_connections)
-                .await
-                .context("transport/internet/reality: processed invalid connection")?
-            else {
-                return Ok(None);
-            };
-            if self.config.log_connections {
-                eprintln!(
-                    "connection={id} reality_tls_group={:?}",
-                    socket
-                        .get_ref()
-                        .1
-                        .negotiated_key_exchange_group()
-                        .map(|g| g.name())
-                );
+        let result = match (inbound, &self.reality) {
+            (Inbound::Xhttp(socket), None) => {
+                self.encryption.handshake(socket, tokio::io::split).await
             }
-            self.encryption.handshake(socket, tokio::io::split).await
-        } else {
-            self.encryption
-                .handshake(socket, TcpStream::into_split)
-                .await
+            (Inbound::Xhttp(_), Some(_)) => bail!("unexpected XHTTP on REALITY"),
+            (Inbound::Tcp(socket), None) => {
+                self.encryption
+                    .handshake(socket, TcpStream::into_split)
+                    .await
+            }
+            (Inbound::Tcp(socket), Some(reality)) => {
+                let Some(socket) = reality
+                    .accept(socket, self.config.log_connections)
+                    .await
+                    .context("transport/internet/reality: processed invalid connection")?
+                else {
+                    return Ok(None);
+                };
+                if self.config.log_connections {
+                    eprintln!(
+                        "connection={id} reality_tls_group={:?}",
+                        socket
+                            .get_ref()
+                            .1
+                            .negotiated_key_exchange_group()
+                            .map(|g| g.name())
+                    );
+                }
+                self.encryption.handshake(socket, tokio::io::split).await
+            }
         };
         Ok(Some(result.context(
             "proxy/vless/encryption: failed to process request handshake",
         )?))
     }
 
-    async fn handle(&self, socket: TcpStream, peer: SocketAddr, id: u64, started: Instant) {
+    async fn handle(&self, inbound: Inbound, peer: SocketAddr, id: u64, started: Instant) {
         let config = &self.config;
         let limits = &config.limits;
         let mut destination = None;
         let result: Result<()> = async {
-            forward::configure_tcp(&socket, limits)
-                .context("transport/internet/tcp: failed to configure inbound connection")?;
             let request = timeout(Duration::from_secs(limits.handshake_timeout_secs), async {
                 let _permit = self.handshakes.acquire().await?;
                 // Release TLS and key-exchange state at the end of negotiation.
                 // A queued or long-lived connection does not carry its full future.
-                let Some((mut reader, mut writer, resumed)) = Box::pin(self.negotiate(socket, id)).await? else {
+                let Some((mut reader, mut writer, resumed)) = Box::pin(self.negotiate(inbound, id)).await? else {
                     return Ok(None);
                 };
                 let req = forward::request(&mut reader, config)
@@ -680,7 +567,14 @@ async fn serve(mut config: Config) -> Result<()> {
         config.limits.keepalive_interval_secs,
         config.limits.idle_timeout_secs
     );
-    let clients = Arc::new(Semaphore::new(config.limits.max_connections));
+    // A tunnel uses separate origin sockets for streaming GET and pooled
+    // POST. Counting both against the session cap can lock out all uploads.
+    let socket_limit = if config.xhttp.is_some() {
+        config.limits.max_connections * 2 + 32
+    } else {
+        config.limits.max_connections
+    };
+    let clients = Arc::new(Semaphore::new(socket_limit));
     let node = Arc::new(Node {
         handshakes: Semaphore::new(config.limits.max_handshakes),
         outbounds: Arc::new(Semaphore::new(config.limits.max_connections)),
@@ -691,8 +585,14 @@ async fn serve(mut config: Config) -> Result<()> {
         resumes: AtomicU64::new(0),
         retries: AtomicU64::new(0),
     });
+    let http = node
+        .config
+        .xhttp
+        .as_ref()
+        .map(|settings| Arc::new(xhttp::Server::new(node.clone(), &settings.path)));
     let mut tasks = JoinSet::new();
     let mut maintenance = tokio::time::interval(Duration::from_secs(30));
+    let mut http_gc = tokio::time::interval(Duration::from_secs(1));
     maintenance.tick().await;
     let mut total = 0u64;
     let shutdown = shutdown_signal();
@@ -700,10 +600,13 @@ async fn serve(mut config: Config) -> Result<()> {
     loop {
         tokio::select! {
             r = &mut shutdown => { r?; break; },
+            _ = http_gc.tick(), if http.is_some() => {
+                if let Some(http) = &http { http.prune(); }
+            },
             _ = maintenance.tick() => {
                 node.encryption.prune();
                 eprintln!("stats active={} accepted={total} errors={} resumed={} retry={}",
-                    node.config.limits.max_connections - clients.available_permits(),
+                    socket_limit - clients.available_permits(),
                     node.errors.load(Ordering::Relaxed), node.resumes.load(Ordering::Relaxed),
                     node.retries.load(Ordering::Relaxed));
             },
@@ -719,12 +622,22 @@ async fn serve(mut config: Config) -> Result<()> {
                 };
                 let Ok(client_permit) = clients.clone().try_acquire_owned() else { drop(socket); continue; };
                 let node = node.clone();
+                let http = http.clone();
                 total += 1;
                 let id = total;
                 let started = Instant::now();
                 tasks.spawn(async move {
                     let _client = client_permit;
-                    node.handle(socket, peer, id, started).await;
+                    if let Err(error) = forward::configure_tcp(&socket, &node.config.limits) {
+                        node.errors.fetch_add(1, Ordering::Relaxed);
+                        eprintln!("connection={id} transport/internet/tcp: failed to configure inbound connection: {error:#}");
+                        return;
+                    }
+                    if let Some(http) = http {
+                        http.serve(socket, peer, id).await;
+                    } else {
+                        node.handle(Inbound::Tcp(socket), peer, id, started).await;
+                    }
                 });
             }
         }
@@ -752,12 +665,45 @@ fn xray_error_chain(error: &anyhow::Error) -> String {
     format!("connection ends > {chain}")
 }
 
+fn origin_port(ip: std::net::IpAddr) -> Result<u16> {
+    for _ in 0..100 {
+        let port = OsRng.gen_range(10000..=60000);
+        if std::net::TcpListener::bind((ip, port)).is_ok() {
+            return Ok(port);
+        }
+    }
+    bail!("could not find an available XHTTP origin port on {ip}")
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let command = args.first().map(String::as_str).unwrap_or("help");
     if ["help", "--help", "-h"].contains(&command) {
         println!(
-            "vless-rust {} (reference {REFERENCE})\n\nCommands:\n  init --config FILE --host HOST [--listen-host IP] [--port PORT] [--uuid UUID] [--auth mlkem768] [--mode native|xorpub|random] [--vision] [--reality [--server-name DOMAIN] [--target HOST:PORT] [--mldsa65]]\n  configure --config FILE --host HOST [--listen-host IP] [--port PORT] [--uuid UUID] [--rekey] [--vision|--no-vision] [--mldsa65|--no-mldsa65] [--auth mlkem768] [--mode native|xorpub|random]\n  link --config FILE --host HOST\n  v2rayn-link --config FILE --host HOST\n  xray-outbound --config FILE --host HOST\n  keygen [--auth mlkem768] [--mode native|xorpub|random]\n  check --config FILE\n  run --config FILE\n  version\n  capabilities\n\nAll nodes use ML-KEM-768 authentication. Supports VLESS Encryption and experimental REALITY + XTLS Vision over direct TCP with optional ML-DSA-65 proof. VLESS Encryption retains its ML-KEM-768 + X25519 hybrid ephemeral exchange; REALITY uses X25519 keys for Xray compatibility. Default REALITY SNI/target: www.nvidia.com / www.nvidia.com:443. Target-derived shaping is limited and not full fingerprint replication.\nConfiguration contains private keys: keep them private.",
+            "vless-rust {} (reference {REFERENCE})
+
+Commands
+  init --config FILE --host HOST [--listen-host IP] [--port PORT] [--uuid UUID] [--auth mlkem768] [--mode native|xorpub|random] [--vision] [--reality [--server-name DOMAIN] [--target HOST:PORT] [--mldsa65]] [--fingerprint BROWSER]
+  init --config FILE --xhttp [--host DOMAIN] [--port ORIGIN_PORT] [--path PATH] [--fingerprint BROWSER]
+  configure --config FILE --host HOST [--listen-host IP] [--port PORT] [--uuid UUID] [--rekey] [--vision|--no-vision] [--mldsa65|--no-mldsa65] [--auth mlkem768] [--mode native|xorpub|random] [--fingerprint BROWSER]
+  link|v2rayn-link|xray-outbound --config FILE --host HOST [--server-name DOMAIN] [--edge-port PORT] [--fingerprint BROWSER]
+  listen --config FILE
+  keygen [--auth mlkem768] [--mode native|xorpub|random]
+  check --config FILE
+  run --config FILE
+  version
+  capabilities
+
+XHTTP packet-up defaults to a random loopback HTTP port behind a tunnel.
+Set the client address, TLS SNI and HTTP Host to the published domain, port 443.
+Browser presets for XHTTP and REALITY are chrome (default), firefox and safari.
+XHTTP defaults to ECH. Use --ech or --no-ech for init, configure and client exports.
+Safari on Xray 26.12.31 requires --no-ech (visible SNI).
+All nodes use ML-KEM-768 authentication with the ML-KEM-768 + X25519 hybrid exchange.
+Experimental REALITY + XTLS Vision over direct TCP supports optional ML-DSA-65 proof.
+Default REALITY SNI/target: www.nvidia.com / www.nvidia.com:443.
+Target-derived shaping is limited and not full fingerprint replication.
+Configuration contains private keys. Keep them private.",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -772,7 +718,9 @@ fn main() -> Result<()> {
     }
     if command == "capabilities" {
         ensure!(args.len() == 1, "unexpected capabilities arguments");
-        println!("vless-encryption xtls-vision reality-experimental reality-mldsa65");
+        println!(
+            "vless-encryption xtls-vision reality-experimental reality-mldsa65 xhttp-packet-up"
+        );
         return Ok(());
     }
     let mut path = None;
@@ -784,6 +732,11 @@ fn main() -> Result<()> {
     let mut mode = None;
     let mut rekey = false;
     let mut use_reality = false;
+    let mut use_xhttp = false;
+    let mut xhttp_path = None;
+    let mut edge_port = None;
+    let mut fingerprint = None;
+    let mut ech = None;
     let mut vision_setting = None;
     let mut mldsa65_setting = None;
     let mut mldsa65 = false;
@@ -799,6 +752,21 @@ fn main() -> Result<()> {
         }
         if command == "init" && option == "--reality" {
             use_reality = true;
+            i += 1;
+            continue;
+        }
+        if command == "init" && option == "--xhttp" {
+            use_xhttp = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            command,
+            "init" | "configure" | "link" | "v2rayn-link" | "xray-outbound"
+        ) && matches!(option, "--ech" | "--no-ech")
+        {
+            ensure!(ech.is_none(), "choose only one of --ech and --no-ech");
+            ech = Some(option == "--ech");
             i += 1;
             continue;
         }
@@ -829,7 +797,7 @@ fn main() -> Result<()> {
         match (command, option) {
             (
                 "run" | "check" | "init" | "configure" | "link" | "v2rayn-link" | "xray-outbound"
-                | "migrate-mux",
+                | "migrate-mux" | "listen",
                 "--config" | "-config",
             ) => path = Some(value),
             ("init" | "configure" | "link" | "v2rayn-link" | "xray-outbound", "--host") => {
@@ -858,7 +826,21 @@ fn main() -> Result<()> {
                 )
             }
             ("import-xray", "--port") => port = Some(value.parse::<u16>().context("invalid port")?),
-            ("init", "--server-name") => server_name = Some(value.clone()),
+            ("init" | "link" | "v2rayn-link" | "xray-outbound", "--server-name") => {
+                server_name = Some(value.clone())
+            }
+            ("link" | "v2rayn-link" | "xray-outbound", "--edge-port") => {
+                edge_port = Some(value.parse::<u16>().context("invalid edge port")?);
+            }
+            ("init", "--path") => xhttp_path = Some(value.clone()),
+            ("init" | "configure" | "link" | "v2rayn-link" | "xray-outbound", "--fingerprint") => {
+                fingerprint = Some(match value.as_str() {
+                    "chrome" => Fingerprint::Chrome,
+                    "firefox" => Fingerprint::Firefox,
+                    "safari" => Fingerprint::Safari,
+                    _ => bail!("--fingerprint must be chrome, firefox or safari"),
+                });
+            }
             ("init", "--target") => target = Some(value.clone()),
             ("keygen" | "init" | "configure", "--auth") => {
                 ensure!(
@@ -882,24 +864,38 @@ fn main() -> Result<()> {
         }
         "init" => {
             let path = Path::new(path.context("--config required")?);
-            let host = host.context("--host required")?;
+            let host = host
+                .map(String::as_str)
+                .or(use_xhttp.then_some("change-me.invalid"))
+                .context("--host required")?;
+            ensure!(use_xhttp || xhttp_path.is_none(), "--path requires --xhttp");
             ensure!(
-                !host.is_empty()
-                    && host
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c)),
-                "invalid subscription host"
+                !use_xhttp || !use_reality,
+                "--xhttp conflicts with --reality"
             );
+            let ip = listen_host.unwrap_or(if use_xhttp { "127.0.0.1" } else { "::" }.parse()?);
+            let port = match port {
+                Some(p) => p,
+                None if use_xhttp => origin_port(ip)?,
+                None => 443,
+            };
             let (decryption, _) = keypair(mode.unwrap_or("native"))?;
             let uuid = uuid.unwrap_or_else(Uuid::new_v4);
             ensure!(!mldsa65 || use_reality, "--mldsa65 requires --reality");
-            let config = Config {
-                listen: SocketAddr::new(listen_host.unwrap_or("::".parse()?), port.unwrap_or(443)),
+            let mut config = Config {
+                listen: SocketAddr::new(ip, port),
                 users: vec![uuid],
                 decryption: Zeroizing::new(decryption),
                 vision: vision_setting.unwrap_or(false),
+                xhttp: use_xhttp.then(|| config::Xhttp {
+                    path: xhttp_path.unwrap_or_else(|| format!("/{}", Uuid::new_v4().simple())),
+                    no_ech: false,
+                }),
+                fingerprint: Fingerprint::default(),
                 reality: if use_reality {
-                    let name = server_name.unwrap_or_else(|| "www.nvidia.com".to_owned());
+                    let name = server_name
+                        .take()
+                        .unwrap_or_else(|| "www.nvidia.com".to_owned());
                     Some(reality::RealityConfig::generate_with_mldsa65(
                         name,
                         target.unwrap_or_else(|| "www.nvidia.com:443".to_owned()),
@@ -907,34 +903,38 @@ fn main() -> Result<()> {
                     )?)
                 } else {
                     ensure!(
-                        server_name.is_none() && target.is_none() && !mldsa65,
-                        "--server-name/--target/--mldsa65 require --reality"
+                        (use_xhttp || server_name.is_none()) && target.is_none() && !mldsa65,
+                        "--target/--mldsa65 require --reality, --server-name requires --reality or --xhttp"
                     );
                     None
                 },
                 limits: Limits::default(),
                 log_connections: false,
             };
+            config.set_client_options(fingerprint, ech)?;
             config.validate()?;
-            let link = subscription(&config, host)?;
+            let link = Client::new(&config, host, server_name.as_deref(), None)?.subscription()?;
             write_new_config(path, &config)?;
             println!("{link}");
         }
-        "xray-outbound" | "v2rayn-link" => {
-            let config = Config::load(Path::new(path.context("--config required")?))?;
-            let outbound = xray_outbound(&config, host.context("--host required")?)?;
-            if command == "v2rayn-link" {
-                println!("{}", v2rayn_link(outbound, config.listen.port())?);
-            } else {
-                println!("{}", serde_json::to_string_pretty(&outbound)?);
+        "link" | "xray-outbound" | "v2rayn-link" => {
+            let mut config = Config::load(Path::new(path.context("--config required")?))?;
+            config.set_client_options(fingerprint, ech)?;
+            let client = Client::new(
+                &config,
+                host.context("--host required")?,
+                server_name.as_deref(),
+                edge_port,
+            )?;
+            match command {
+                "v2rayn-link" => println!("{}", client.v2rayn_link()?),
+                "link" => println!("{}", client.subscription()?),
+                _ => println!("{}", serde_json::to_string_pretty(&client.outbound()?)?),
             }
         }
-        "link" => {
+        "listen" => {
             let config = Config::load(Path::new(path.context("--config required")?))?;
-            println!(
-                "{}",
-                subscription(&config, host.context("--host required")?)?
-            );
+            println!("{}", config.listen);
         }
         "configure" => {
             let path = Path::new(path.context("--config required")?);
@@ -963,6 +963,7 @@ fn main() -> Result<()> {
             if let Some(enabled) = vision_setting {
                 config.vision = enabled;
             }
+            config.set_client_options(fingerprint, ech)?;
             if let Some(enabled) = mldsa65_setting {
                 let reality = config
                     .reality
@@ -978,7 +979,8 @@ fn main() -> Result<()> {
                 *config.users.first_mut().context("missing user UUID")? = uuid;
             }
             config.validate()?;
-            let link = subscription(&config, host.context("--host required")?)?;
+            let link = Client::new(&config, host.context("--host required")?, None, None)?
+                .subscription()?;
             replace_config(path, &config)?;
             println!("{link}");
         }

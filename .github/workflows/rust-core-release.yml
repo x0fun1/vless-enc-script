@@ -91,12 +91,18 @@ jobs:
       - name: Build release binary
         working-directory: rust-core
         run: cargo build --locked --release
-      - name: Configuration and REALITY policy regressions
+      - name: Check the menu with the release binary
+        run: python3 tests/regression.py ManagerTests.test_xhttp_real_core_menu_exports
+      - name: Configuration, XHTTP and REALITY policy regressions
         run: >-
           python3 rust-core/tools/regression.py
           Regression.test_atomic_reconfiguration_preserves_credentials_for_concurrent_readers
           Regression.test_configure_preserves_service_group_read_access
           Regression.test_xray_outbound_preserves_credentials_and_mux_formats
+          Regression.test_xhttp_origin_and_client_exports
+          Regression.test_xhttp_invalid_options_never_write
+          Regression.test_xhttp_http1_origin_session_limits_and_cleanup
+          Regression.test_xhttp_full_queue_delays_only_its_own_request_body
           Regression.test_mux_default_migration_preserves_links_and_custom_limits
           Regression.test_oversized_configuration_and_import_are_rejected
           Regression.test_reality_fallback_cannot_connect_to_private_target_by_default
@@ -166,12 +172,15 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "vless-rust $PACKAGE_VERSION" \
-            --notes "节点信息直接显示通用链接和 v2rayN 专用链接
+            --notes "新增 XHTTP packet-up 回源和链式代理稳定性修复
 
-          - 新建节点或选择 1 → 2 查看已有节点时，同时显示两条链接。Shadowrocket 等客户端继续使用原通用链接。
-          - 在 v2rayN 主窗口按 Ctrl+V 导入完整的 v2rayn://outbound/ 专用链接。将新出站放到链式代理的落地位置，保留原前置节点。无需手动导入 JSON。
-          - 专用链接兼容 Xray 26.12.22 和 26.11.9，默认每条 Mux 连接最多 128 路。手动设置的较低上限会保留，仅启用新版复用。菜单 1 → 4 仍可导出 JSON。
-          - 两条链接都含节点凭据，请勿公开。原分享链接和 link.txt 不变，无需重建节点。
+          - 运行 sudo venc 选择 1 → 1 → 3，新建 VLESS + ENC + XHTTP。手动将 Cloudflare Tunnel 已发布域名指向菜单显示的本机 HTTP 回源端口。客户端默认使用 443 和 XMUX 单连接。
+          - 使用 Xray 26.12.31 获取对应的浏览器 HTTP/2 特征。默认 Chrome + ECH，可选 Firefox + ECH。Safari 需关闭 ECH，真实 SNI 可见。
+          - 选择 1 → 5 临时指定域名、连接地址和指纹，导出通用链接、v2rayN 专用链接和 JSON。请保管好这些凭据。
+          - 普通 TCP 和 REALITY 的 Mux 增加跨前置保活、阻塞子流隔离和编号复用保护。原有节点无需重建。
+          - 修复 systemd 卸载已停止的节点实例时，安装器误判升级失败并回滚的问题。
+
+          [Cloudflare Tunnel 配置指南](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/XHTTP.md)
 
           运行 sudo venc，依次选择 3 → 1，确认版本后输入 1。升级会短暂重启运行中的节点。
 

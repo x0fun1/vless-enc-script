@@ -1,4 +1,5 @@
 """Deployment/menu regressions; fake services operate only in a temp directory."""
+import base64
 import json
 import os
 import pathlib
@@ -11,10 +12,12 @@ import sys
 import tempfile
 import textwrap
 import unittest
+import urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 INSTALLER = ROOT / "install.sh"
 MANAGER = ROOT / "rust-core/venc"
+REAL_CORE = ROOT / "rust-core/target/release" / ("vless-rust.exe" if os.name == "nt" else "vless-rust")
 IPV4_HELPER = ROOT / "rust-core/prefer-ipv4.sh"
 PACKAGE_VERSION = re.search(
     r'(?m)^version = "([^"]+)"$', (ROOT / "rust-core/Cargo.toml").read_text(encoding="utf-8")
@@ -92,17 +95,29 @@ elif kind == "systemctl":
 elif kind == "core":
     command = args[0]
     if command == "capabilities":
-        print("vless-encryption xtls-vision" + ("" if os.environ.get("FAKE_NO_REALITY") else " reality-experimental reality-mldsa65"))
+        print("vless-encryption xtls-vision" + ("" if os.environ.get("FAKE_NO_REALITY") else " reality-experimental reality-mldsa65")
+              + ("" if os.environ.get("FAKE_NO_XHTTP") else " xhttp-packet-up"))
         sys.exit(0)
-    options = {args[i]: args[i+1] for i in range(1, len(args)-1) if args[i].startswith("--") and args[i] not in ("--reality", "--vision", "--mldsa65")}
+    flags = ("--reality", "--vision", "--mldsa65", "--xhttp", "--ech", "--no-ech")
+    options = {args[i]: args[i+1] for i in range(1, len(args)-1) if args[i].startswith("--") and args[i] not in flags}
     path = pathlib.Path(options["--config"])
     if command == "init":
         if path.exists(): sys.exit(2)
         config = {"listen": "[::]:" + options["--port"], "users": [str(uuid.uuid4())], "decryption": str(uuid.uuid4()), "reality": "--reality" in args, "vision": "--vision" in args, "auth": options.get("--auth", "mlkem768"), "server_name": options.get("--server-name", "www.nvidia.com"), "target": options.get("--target", "www.nvidia.com:443")}
         if "--mldsa65" in args: config["reality_mldsa65_seed"] = "seed"
+        if "--xhttp" in args:
+            config["listen"] = options["--listen-host"] + ":" + options["--port"]
+            config["xhttp"] = {"path": "/test", "no_ech": "--no-ech" in args}
+            config["fingerprint"] = options["--fingerprint"]
         path.write_text(json.dumps(config))
     else: config = json.loads(path.read_text())
     if command in ("init", "link"):
+        if "xhttp" in config:
+            name = options.get("--server-name", options["--host"])
+            fp = options.get("--fingerprint", config["fingerprint"])
+            ech = "--ech" in args or ("--no-ech" not in args and not config["xhttp"]["no_ech"])
+            print(f"vless://{config['users'][0]}@{options['--host']}:443?encryption=key&security=tls&type=xhttp&mode=packet-up&sni={name}&fp={fp}" + ("&ech=resolver" if ech else ""))
+            sys.exit(0)
         security = f"reality&sni={config.get('server_name', 'www.nvidia.com')}&pbk=key&sid=abcd&spx=%2Frandom" + ("&pqv=verify-key" if config.get("reality_mldsa65_seed") else "") if config["reality"] else "none"
         flow = "&flow=xtls-rprx-vision" if config.get("vision") else ""
         print(f"vless://{config['users'][0]}@{options['--host']}:{config['listen'].rsplit(':', 1)[1]}?encryption=key&security={security}&type=tcp{flow}")
@@ -110,6 +125,7 @@ elif kind == "core":
         print("v2rayn://outbound/" + config["users"][0])
     elif command == "xray-outbound":
         print(json.dumps({"protocol": "vless", "settings": {"address": options["--host"], "id": config["users"][0]}}))
+    elif command == "listen": print(config["listen"])
     elif command == "check": print("configuration valid")
     else: raise AssertionError("must not reconfigure existing nodes")
 else: raise AssertionError(kind)
@@ -136,7 +152,8 @@ class DeploymentInstallerTests(unittest.TestCase):
     def test_versioned_bundle_and_no_automatic_node_creation(self):
         install = (ROOT / "rust-core/install.sh").read_text(encoding="utf-8")
         source = INSTALLER.read_text(encoding="utf-8")
-        self.assertIn(f"vless-rust {PACKAGE_VERSION} reference Xray-core v26.11.9", install)
+        self.assertIn(f"vless-rust {PACKAGE_VERSION} reference Xray-core v26.12.31", install)
+        self.assertIn('CORE_REFERENCE="Xray-core v26.12.31"', source)
         self.assertIn(f'CORE_VERSION="{PACKAGE_VERSION}"', source)
         self.assertIn(f'VENC_VERSION="{PACKAGE_VERSION}"', MANAGER.read_text(encoding="utf-8"))
         self.assertIn('releases/download/vless-rust-v${CORE_VERSION}', source)
@@ -163,7 +180,7 @@ class DeploymentInstallerTests(unittest.TestCase):
         versions = [PACKAGE_VERSION] + [".".join(str(rng.randrange(100)) for _ in range(3)) for _ in range(5)]
         for version in versions:
             with self.subTest(version=version):
-                core_version = f"vless-rust {version} reference Xray-core v26.11.9"
+                core_version = f"vless-rust {version} reference Xray-core v26.12.31"
                 result = subprocess.run(
                     [BASH, "-c", message], capture_output=True, text=True, timeout=15,
                     env=os.environ | {"core_version": core_version},
@@ -195,6 +212,30 @@ class DeploymentInstallerTests(unittest.TestCase):
         )
         self.assertIn("systemctl enable --now vless-rust-journal-retention.timer", installer)
         self.assertIn("journalctl --namespace=vless-rust", MANAGER.read_text(encoding="utf-8"))
+
+    def test_upgrade_and_rollback_restart_unloaded_systemd_instances(self):
+        installer = (ROOT / "rust-core/install.sh").read_text(encoding="utf-8")
+        helper = installer[installer.index("start_node() {"):].split("\n}", 1)[0] + "\n}\n"
+        self.assertEqual(installer.count('start_node "$unit"'), 2)
+        script = """
+        set -eu
+        systemctl() {
+            echo "$1"
+            case "$1" in
+                is-failed) [[ "$STATE" == failed ]] ;;
+                reset-failed) [[ "$STATE" == failed ]] ;;
+                start) [[ "$STATE" != broken ]] ;;
+                *) return 1 ;;
+            esac
+        }
+        """ + helper + 'start_node vless-rust@node-123.service'
+        for state in ("unloaded", "inactive", "failed", "broken"):
+            with self.subTest(state=state):
+                result = subprocess.run([BASH, "-c", script], env=os.environ | {"STATE": state},
+                                        capture_output=True, text=True, timeout=15)
+                expected = ["is-failed", "reset-failed", "start"] if state == "failed" else ["is-failed", "start"]
+                self.assertEqual(result.stdout.splitlines(), expected)
+                self.assertEqual(result.returncode == 0, state != "broken", result.stderr)
 
     def test_all_install_scripts_parse(self):
         for path in (INSTALLER, ROOT / "rust-core/install.sh", MANAGER, IPV4_HELPER):
@@ -519,6 +560,73 @@ class ManagerTests(unittest.TestCase):
         self.assertIn("已分配给其他节点", result.stderr)
         self.assertEqual(self.configs(), before)
         self.assertEqual(sum(call[0] == "enable" for call in self.calls()), 1)
+
+    def test_xhttp_origin_is_local_and_distinct_from_edge_and_default_host(self):
+        result = self.run_menu("1\n1\n3\n\n\n\n0\n", VENC_DEFAULT_HOST="203.0.113.23")
+        self.assertIn("http://127.0.0.1:20001", result.stdout)
+        self.assertIn("@change-me.invalid:443?", result.stdout)
+        self.assertIn("fp=chrome&ech=", result.stdout)
+        self.assertNotIn("请放行 20001", result.stdout)
+        self.assertNotIn("203.0.113.23", result.stdout)
+        self.assertFalse((self.nodes.parent / "public-host").exists())
+        before = self.configs()
+        result = self.run_menu("1\n5\n1\nedge.example.com\n192.0.2.11\n2\n0\n")
+        self.assertIn("@192.0.2.11:443?", result.stdout)
+        self.assertIn("sni=edge.example.com&fp=firefox&ech=", result.stdout)
+        self.assertEqual(before, self.configs())
+        result = self.run_menu("2\n4\n1\n1\n1\n1\n20001\n0\n")
+        self.assertIn("端口 20001 已被", result.stderr)
+        self.assertEqual(before, self.configs())
+        result = self.run_menu("1\n1\n1\n443\n0\n")
+        self.assertIn("@203.0.113.1:443?", result.stdout)
+        self.assertEqual(len(self.configs()), 2)
+
+    def test_xhttp_safari_is_explicit_and_failed_creation_is_atomic(self):
+        output = self.run_menu("1\n1\n3\n18553\nedge.example.com\n3\n0\n").stdout
+        self.assertIn("http://127.0.0.1:18553", output)
+        self.assertIn("@edge.example.com:443?", output)
+        self.assertIn("fp=safari", output)
+        self.assertIn("此链接未启用 ECH", output)
+        self.assertNotIn("&ech=", output)
+        before = self.configs()
+        for menu, env in [("1\n1\n3\n0\n", {"FAKE_NO_XHTTP": "1"}),
+                          ("1\n1\n3\n18554\n\n4\n0\n", {}),
+                          ("1\n1\n3\n18554\n\n2\n0\n", {"FAKE_START_FAILURE": "1"})]:
+            self.run_menu(menu, **env)
+            self.assertEqual(before, self.configs())
+        self.assertFalse(list(self.nodes.glob(".create.*")))
+
+    @unittest.skipUnless(REAL_CORE.is_file(), "build the release core to verify real menu output")
+    def test_xhttp_real_core_menu_exports(self):
+        # Keep system commands mocked. Only init/check/listen/link use the actual binary.
+        wrapper = self.root / "usr/local/bin/vless-rust"
+        wrapper.write_text(f'#!/usr/bin/env bash\nexec {shlex.quote(REAL_CORE.as_posix())} "$@"\n',
+                           encoding="utf-8", newline="\n")
+        created = self.run_menu("1\n1\n3\n\n\n\n0\n")
+        self.assertIn("http://127.0.0.1:20001", created.stdout)
+        self.assertIn("@change-me.invalid:443?", created.stdout)
+        saved = self.configs()
+        self.assertEqual(len(saved), 1)
+        cfg = json.loads(next(iter(saved.values())))
+        self.assertEqual(cfg["listen"], "127.0.0.1:20001")
+        self.assertIn("占位域名", self.run_menu("1\n4\n1\n0\n").stdout)
+        export = self.run_menu("1\n5\n1\nedge.example.com\n192.0.2.32\n2\n0\n")
+        lines = export.stdout.splitlines()
+        url = urllib.parse.urlsplit(next(line for line in lines if line.startswith("vless://")))
+        self.assertEqual((url.hostname, url.port), ("192.0.2.32", 443))
+        q = dict(urllib.parse.parse_qsl(url.query))
+        self.assertEqual(q["fp"], "firefox")
+        self.assertEqual(q["sni"], "edge.example.com")
+        self.assertEqual(q["path"], cfg["xhttp"]["path"])
+        self.assertEqual(q["host"], q["sni"])
+        encoded = next(line for line in lines if line.startswith("v2rayn://outbound/")).split("/")[-1]
+        item = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))["CustomOutboundObj"]
+        self.assertEqual(item["settings"]["encryption"], q["encryption"])
+        stream = item["streamSettings"]
+        self.assertEqual(stream["tlsSettings"]["echConfigList"], q["ech"])
+        self.assertEqual(stream["xhttpSettings"]["extra"], json.loads(q["extra"]))
+        self.assertNotIn(cfg["decryption"].split(".")[-1], export.stdout)
+        self.assertEqual(saved, self.configs())
 
     def test_start_failure_removes_only_new_node(self):
         self.run_menu("1\n1\n1\n18443\n0\n")

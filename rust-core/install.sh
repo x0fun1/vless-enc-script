@@ -57,7 +57,7 @@ if [[ -z "$BINARY" ]]; then
     cargo build --manifest-path "$ROOT/Cargo.toml" --locked --release
     BINARY="$ROOT/target/release/vless-rust"
 fi
-[[ -x "$BINARY" ]] && core_version=$("$BINARY" version) && [[ "$core_version" == 'vless-rust 0.3.19 reference Xray-core v26.11.9' ]] || { printf 'Expected vless-rust 0.3.19, reference Xray-core v26.11.9.\n' >&2; exit 1; }
+[[ -x "$BINARY" ]] && core_version=$("$BINARY" version) && [[ "$core_version" == 'vless-rust 0.4.0 reference Xray-core v26.12.31' ]] || { printf 'Expected vless-rust 0.4.0, reference Xray-core v26.12.31.\n' >&2; exit 1; }
 if ! getent group vless-rust >/dev/null; then groupadd --system vless-rust; fi
 if ! id vless-rust >/dev/null 2>&1; then useradd --system --gid vless-rust --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin vless-rust; fi
 install -d -m 0750 -o root -g vless-rust /usr/local/etc/vless-rust /usr/local/etc/vless-rust/nodes
@@ -108,6 +108,15 @@ while read -r unit _; do
         *) printf 'Service %s is changing state; retry later.\n' "$unit" >&2; exit 1 ;;
     esac
 done <<< "$units"
+start_node() {
+    local unit=$1
+    # systemd may unload a stopped template instance before the journal
+    # restart completes. Only a failed instance needs reset-failed.
+    if systemctl is-failed --quiet "$unit"; then
+        systemctl reset-failed "$unit" || return 1
+    fi
+    systemctl start "$unit"
+}
 SNAPSHOT=$(mktemp -d /tmp/vless-rust-rollback.XXXXXX)
 PATHS=("$CORE" "$IPV4_HELPER" "$TCP_HELPER" "$TCP_UNIT" "$TCP_TIMER" "$CONF" "$UNIT" "$TEMPLATE" "$MANAGER" "$JOURNAL_CONF" "$RETENTION_SERVICE" "$RETENTION_TIMER" "${NODE_CONFIGS[@]}")
 cleanup() {
@@ -131,7 +140,7 @@ cleanup() {
         done
         systemctl daemon-reload || failed=true
         systemctl try-restart systemd-journald@vless-rust.service || failed=true
-        for unit in "${ACTIVE[@]}"; do systemctl reset-failed "$unit" || true; systemctl start "$unit" || failed=true; done
+        for unit in "${ACTIVE[@]}"; do start_node "$unit" || failed=true; done
         if [[ "$failed" == true ]]; then printf 'Recovery incomplete. Snapshot: %s\n' "$SNAPSHOT" >&2; exit "$rc"; fi
     fi
     for temporary in "${STAGED[@]}"; do rm -f -- "$temporary"; done
@@ -174,8 +183,7 @@ systemctl try-restart systemd-journald@vless-rust.service
 systemctl start vless-rust-journal-retention.service
 systemctl enable --now vless-rust-journal-retention.timer
 for unit in "${ACTIVE[@]}"; do
-    systemctl reset-failed "$unit"
-    systemctl start "$unit"
+    start_node "$unit"
     pid=$(systemctl show --property=MainPID --value "$unit")
     sleep 3
     [[ "$pid" =~ ^[1-9][0-9]*$ ]] && systemctl is-active --quiet "$unit" && [[ "$pid" == "$(systemctl show --property=MainPID --value "$unit")" ]] || { printf 'Node %s did not stay running.\n' "$unit" >&2; exit 1; }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MPL-2.0
-// Metadata format follows Xray-core v26.11.9 common/mux/frame.go.
+// Wire format shared by v26.11.9 common/mux and v26.12.31 proxy/vless/multiplex.
 use crate::{
     config::Limits,
     forward::{self, Activity, Target},
@@ -10,24 +10,160 @@ use socket2::{Domain, Protocol, Socket, Type};
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UdpSocket,
-    sync::{Semaphore, mpsc},
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
     task::{AbortHandle, JoinSet},
+    time::{Instant, timeout},
 };
 use zeroize::Zeroizing;
+
+const QUEUE_BYTES: usize = 256 * 1024;
+const QUEUE_FRAMES: usize = 32;
+const KEEPALIVE: [u8; 6] = [0, 4, 0, 0, 4, 0];
+// Both Xray Mux readers reject UDP payloads above common/buf.Size with
+// a framing error on the shared carrier. Drop the datagram intact instead.
+const MAX_XUDP_REPLY: usize = 8192;
 
 struct Upload {
     target: Option<Target>,
     payload: Zeroizing<Vec<u8>>,
+    _credit: OwnedSemaphorePermit,
 }
+
+// One binding per generation. A worker can be cancelled while its DATA
+// or END is queued. Only the single, non-cancellable writer touches records.
+#[derive(Default)]
+struct Binding {
+    closed: AtomicBool,
+    retired: Notify,
+}
+
+struct Outbound {
+    bytes: Zeroizing<Vec<u8>>,
+    binding: Option<Arc<Binding>>,
+    terminal: bool,
+}
+
+impl Outbound {
+    fn control(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes: Zeroizing::new(bytes),
+            binding: None,
+            terminal: false,
+        }
+    }
+
+    fn stale(&self) -> bool {
+        self.binding
+            .as_ref()
+            .is_some_and(|b| b.closed.load(Ordering::Acquire))
+    }
+}
+
+// Rejections and unknown-stream replies don't have a worker. Tag those
+// ENDs too, so a subsequent NEW can invalidate one still waiting to write.
+// Only pending frames can retain a strong reference (bounded by the writer).
+#[derive(Default)]
+struct PendingEnds(HashMap<u16, Weak<Binding>>);
+
+impl PendingEnds {
+    fn cancel(&mut self, id: u16) {
+        if let Some(binding) = self.0.remove(&id).and_then(|weak| weak.upgrade()) {
+            binding.closed.store(true, Ordering::Release);
+        }
+    }
+
+    async fn send(&mut self, out: &mpsc::Sender<Outbound>, id: u16, error: bool) -> Result<()> {
+        self.0.retain(|_, binding| binding.strong_count() > 0);
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.0.entry(id) {
+            let binding = Arc::new(Binding::default());
+            entry.insert(Arc::downgrade(&binding));
+            out.send(Outbound {
+                bytes: Zeroizing::new(end(id, error)),
+                binding: Some(binding),
+                terminal: false,
+            })
+            .await?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Output {
+    sender: mpsc::Sender<Outbound>,
+    binding: Arc<Binding>,
+}
+
+impl Output {
+    fn closed(&self) -> bool {
+        self.binding.closed.load(Ordering::Acquire)
+    }
+
+    async fn send(&self, bytes: Zeroizing<Vec<u8>>, terminal: bool) -> Result<()> {
+        if !self.closed() {
+            self.sender
+                .send(Outbound {
+                    bytes,
+                    binding: Some(self.binding.clone()),
+                    terminal,
+                })
+                .await?;
+            if terminal {
+                // Keep this generation visible to a peer END/reuse until
+                // the writer has accepted its final frame.
+                self.binding.retired.notified().await;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Stream {
     sender: mpsc::Sender<Upload>,
     task: AbortHandle,
     generation: u64,
+    binding: Arc<Binding>,
+    credit: Arc<Semaphore>,
+}
+
+impl Stream {
+    fn close(self, reset: bool) {
+        self.binding.closed.store(true, Ordering::Release);
+        if reset || self.credit.available_permits() == QUEUE_BYTES {
+            self.task.abort();
+        } else {
+            // Peer END disallows further replies, but a clean END must
+            // deliver any bytes already accepted before closing the upload.
+            self.binding.retired.notify_one();
+        }
+    }
+
+    async fn queue(&self, target: Option<Target>, payload: Zeroizing<Vec<u8>>) {
+        let credit = self
+            .credit
+            .clone()
+            .acquire_many_owned(payload.len() as u32)
+            .await
+            .expect("Mux byte budget is never closed");
+        // A concurrent worker exit already owns the terminal END.
+        let _ = self
+            .sender
+            .send(Upload {
+                target,
+                payload,
+                _credit: credit,
+            })
+            .await;
+    }
 }
 
 fn reap_stream(streams: &mut HashMap<u16, Stream>, id: u16, generation: u64) {
@@ -64,14 +200,16 @@ async fn frame(reader: &mut Reader, meta: &mut Vec<u8>) -> Result<Option<Frame>>
         (1..=4).contains(&status) && options & !3 == 0,
         "invalid Mux status/options"
     );
+    // A bad address does not destroy framing. Consume the declared payload
+    // before rejecting just that ID. Truncated lengths remain fatal.
     let (network, target) = if status == 1 || (status == 2 && n > 4 && meta[4] == 2) {
-        ensure!(
-            n >= 8 && (meta[4] == 1 || meta[4] == 2),
-            "invalid Mux network"
-        );
-        let port = u16::from_be_bytes([meta[5], meta[6]]);
-        let target = Target::parse(port, meta[7], &meta[8..]).context("invalid Mux destination")?;
-        (Some(meta[4]), Some(target))
+        let target = if n >= 8 && matches!(meta[4], 1 | 2) {
+            let port = u16::from_be_bytes([meta[5], meta[6]]);
+            Target::parse(port, meta[7], &meta[8..]).ok()
+        } else {
+            None
+        };
+        (Some(meta.get(4).copied().unwrap_or_default()), target)
     } else {
         (None, None)
     };
@@ -131,13 +269,13 @@ async fn tcp_stream(
     id: u16,
     target: &Target,
     mut incoming: mpsc::Receiver<Upload>,
-    output: mpsc::Sender<Zeroizing<Vec<u8>>>,
+    output: Output,
     limits: Limits,
     activity: Arc<Activity>,
     log_connection: Option<u64>,
 ) -> Result<()> {
     let mut socket = forward::connect_tcp(target, &limits, log_connection, Some(id)).await?;
-    let downlink_activity = Activity::new();
+    let stream_activity = Activity::new();
     let mut first_reply = log_connection.map(|id| (id, tokio::time::Instant::now()));
     let (mut read, mut write) = socket.split();
     let up = async {
@@ -147,6 +285,7 @@ async fn tcp_stream(
                 .await
                 .context("write request data to destination")?;
             activity.touch();
+            stream_activity.touch();
         }
         write
             .shutdown()
@@ -172,21 +311,23 @@ async fn tcp_stream(
                 );
             }
             output
-                .send(Zeroizing::new(response(id, &buffer[..n], None)))
+                .send(Zeroizing::new(response(id, &buffer[..n], None)), false)
                 .await?;
             activity.touch();
-            downlink_activity.touch();
+            stream_activity.touch();
         }
     };
     tokio::pin!(up, down);
     tokio::select! {
         r = &mut up => {
             r.context("proxy/freedom: failed to process request")?;
-            downlink_activity.drain_after_eof(&mut down, limits.half_close_timeout_secs, "Mux downlink")
+            if output.closed() { return Ok(()); }
+            stream_activity.drain_after_eof(&mut down, limits.half_close_timeout_secs, "Mux downlink")
                 .await
                 .context("proxy/freedom: failed to process response")?;
         },
         r = &mut down => r.context("proxy/freedom: failed to process response")?,
+        r = stream_activity.idle(limits.idle_timeout_secs) => return r,
     }
     Ok(())
 }
@@ -223,7 +364,7 @@ async fn udp_stream(
     id: u16,
     default: &Target,
     mut incoming: mpsc::Receiver<Upload>,
-    output: mpsc::Sender<Zeroizing<Vec<u8>>>,
+    output: Output,
     limits: Limits,
     activity: Arc<Activity>,
 ) -> Result<()> {
@@ -234,6 +375,7 @@ async fn udp_stream(
     let socket = UdpSocket::from_std(socket.into())?;
     // Both directions are polled in this task. No lock spans an await.
     let allowed = std::sync::Mutex::new(UdpPeers::default());
+    let stream_activity = Activity::new();
     let up = async {
         while let Some(data) = incoming.recv().await {
             ensure!(data.payload.len() <= 65507, "Mux UDP datagram too large");
@@ -254,6 +396,7 @@ async fn udp_stream(
                 .unwrap_or_else(|e| e.into_inner())
                 .sent(address);
             activity.touch();
+            stream_activity.touch();
         }
         Ok::<_, anyhow::Error>(())
     };
@@ -264,14 +407,15 @@ async fn udp_stream(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .received(&source);
-                (known && !data.is_empty())
+                (known && (1..=MAX_XUDP_REPLY).contains(&data.len()))
                     .then(|| Zeroizing::new(response(id, data, Some(source))))
             })
             .await
             .context("read UDP datagram from destination")?;
             if let Some(packet) = packet {
-                output.send(packet).await?;
+                output.send(packet, false).await?;
                 activity.touch();
+                stream_activity.touch();
             }
         }
         #[allow(unreachable_code)]
@@ -280,6 +424,7 @@ async fn udp_stream(
     tokio::select! {
         r = up => r.context("proxy/freedom: failed to process request"),
         r = down => r.context("proxy/freedom: failed to process response"),
+        r = stream_activity.idle(limits.idle_timeout_secs) => r,
     }
 }
 
@@ -291,19 +436,32 @@ pub async fn serve(
     log_connection: Option<u64>,
 ) -> Result<()> {
     let activity = Arc::new(forward::start_forwarding(&mut writer, limits).await?);
-    let (out, mut outgoing) = mpsc::channel::<Zeroizing<Vec<u8>>>(2);
+    let (out, mut outgoing) = mpsc::channel::<Outbound>(8);
     let mut tasks = JoinSet::new();
     let mut streams: HashMap<u16, Stream> = HashMap::new();
     let mut generation = 0u64;
     let write = async {
         while let Some(packet) = outgoing.recv().await {
-            writer.write_all(&packet).await?;
-            activity.touch();
+            if packet.stale() {
+                continue;
+            }
+            writer.write_all(&packet.bytes).await?;
+            if let Some(binding) = packet.binding {
+                activity.touch();
+                if packet.terminal {
+                    binding.retired.notify_one();
+                }
+            }
         }
         writer.shutdown().await
     };
     let read = async {
         let mut meta = Vec::new();
+        let mut pending_ends = PendingEnds::default();
+        let mut tcp_carrier = false;
+        let interval = Duration::from_secs(limits.mux_keepalive_secs);
+        let ping = tokio::time::sleep(interval);
+        tokio::pin!(ping);
         loop {
             // Keep the same in-flight read across stream completions. Dropping
             // it mid-frame would discard part of the metadata or payload.
@@ -314,6 +472,18 @@ pub async fn serve(
                     done = tasks.join_next(), if !tasks.is_empty() => {
                         if let Some(Ok((id, version))) = done { reap_stream(&mut streams, id, version); }
                     },
+                    _ = &mut ping, if !interval.is_zero() && tcp_carrier => {
+                        // TCP keepalive cannot cross a proxy hop. A metadata-only
+                        // Mux KeepAlive can. Never send it on standalone XUDP or
+                        // count it as application progress for the idle timeout.
+                        // Xray may also reuse an empty pool for up to 32 s.
+                        let due = activity.last_forwarded_at() + interval;
+                        let now = Instant::now();
+                        if due <= now {
+                            let _ = out.try_send(Outbound::control(KEEPALIVE.to_vec()));
+                        }
+                        ping.as_mut().reset(if due <= now { now + interval } else { due });
+                    }
                     result = &mut next => match result? {
                         Some(f) => break f,
                         None => {
@@ -328,9 +498,32 @@ pub async fn serve(
                 }
             };
             activity.touch();
+            if f.status == 1 {
+                pending_ends.cancel(f.id);
+            }
+            if f.network.is_some() && f.target.is_none() {
+                if let Some(stream) = streams.remove(&f.id) {
+                    stream.close(true);
+                }
+                pending_ends.send(&out, f.id, true).await?;
+                continue;
+            }
             match f.status {
                 1 => {
-                    ensure!(!streams.contains_key(&f.id), "duplicate Mux stream id");
+                    // Xray allows a new binding to replace a wire ID. Invalidate
+                    // queued replies from the old binding, not the whole carrier.
+                    if let Some(previous) = streams.remove(&f.id) {
+                        previous.close(true);
+                    }
+                    while let Some(done) = tasks.try_join_next() {
+                        if let Ok((id, version)) = done {
+                            reap_stream(&mut streams, id, version);
+                        }
+                    }
+                    if budget.available_permits() == 0 && !tasks.is_empty() {
+                        // Give just-aborted children a chance to release permits.
+                        tokio::task::yield_now().await;
+                    }
                     let permit = if streams.len() < limits.max_mux_streams {
                         budget.clone().try_acquire_owned().ok()
                     } else {
@@ -348,41 +541,61 @@ pub async fn serve(
                                 f.id
                             );
                         }
-                        out.send(Zeroizing::new(end(f.id, true))).await?;
+                        pending_ends.send(&out, f.id, true).await?;
                         continue;
                     }
-                    let (sender, receiver) = mpsc::channel(2);
+                    let (sender, receiver) = mpsc::channel(QUEUE_FRAMES);
+                    let credit = Arc::new(Semaphore::new(QUEUE_BYTES));
+                    let binding = Arc::new(Binding::default());
                     let target = f.target.context("missing Mux destination")?;
                     // Queue the first payload before the worker can fail and drop its receiver.
                     if f.options & 1 != 0 {
                         sender
                             .send(Upload {
                                 target: None,
+                                _credit: credit
+                                    .clone()
+                                    .try_acquire_many_owned(f.payload.len() as u32)?,
                                 payload: f.payload,
                             })
                             .await?;
                     }
-                    let output = out.clone();
+                    let output = Output {
+                        sender: out.clone(),
+                        binding: binding.clone(),
+                    };
                     let settings = limits.clone();
                     let activity = activity.clone();
                     let id = f.id;
-                    let network = f.network;
+                    let tcp = f.network == Some(1);
+                    tcp_carrier |= tcp;
                     generation = generation
                         .checked_add(1)
                         .context("Mux generation counter exhausted")?;
                     let version = generation;
                     let task = tasks.spawn(async move {
                         let _permit = permit;
-                        let result = if network == Some(1) {
-                            tcp_stream(id, &target, receiver, output.clone(), settings, activity, log_connection).await
-                        } else {
-                            udp_stream(id, &target, receiver, output.clone(), settings, activity).await
+                        let grace = Duration::from_secs(settings.half_close_timeout_secs);
+                        let transfer = async {
+                            if tcp {
+                                tcp_stream(id, &target, receiver, output.clone(), settings, activity, log_connection).await
+                            } else {
+                                udp_stream(id, &target, receiver, output.clone(), settings, activity).await
+                            }
+                        };
+                        tokio::pin!(transfer);
+                        let result = tokio::select! {
+                            result = &mut transfer => result,
+                            _ = output.binding.retired.notified() => {
+                                let _ = timeout(grace, &mut transfer).await;
+                                return (id, version);
+                            }
                         };
                         if let Err(e) = &result {
                             let chain = e.chain().map(ToString::to_string).collect::<Vec<_>>().join(" > ");
                             eprintln!("mux_stream={id} destination={target} error=common/mux: failed to handle mux stream > {chain}");
                         }
-                        let _ = output.send(Zeroizing::new(end(id, result.is_err()))).await;
+                        let _ = output.send(Zeroizing::new(end(id, result.is_err())), true).await;
                         (id, version)
                     });
                     streams.insert(
@@ -391,33 +604,43 @@ pub async fn serve(
                             sender,
                             task,
                             generation: version,
+                            binding,
+                            credit,
                         },
                     );
                 }
-                2 => {
+                2 if f.options & 1 != 0 => {
                     if let Some(stream) = streams.get(&f.id) {
-                        if f.options & 1 != 0
-                            && stream
-                                .sender
-                                .send(Upload {
-                                    target: f.target,
-                                    payload: f.payload,
-                                })
-                                .await
-                                .is_err()
+                        // Give a healthy burst bounded backpressure, but a
+                        // wedged destination must not own the reader forever.
+                        if timeout(
+                            Duration::from_secs(limits.mux_queue_timeout_secs),
+                            stream.queue(f.target, f.payload),
+                        )
+                        .await
+                        .is_err()
                         {
-                            out.send(Zeroizing::new(end(f.id, true))).await?;
+                            if let Some(stalled) = streams.remove(&f.id) {
+                                stalled.close(true);
+                            }
+                            if let Some(connection) = log_connection {
+                                eprintln!(
+                                    "connection={connection} mux_stream={} event=mux_rejected reason=upload_stalled",
+                                    f.id
+                                );
+                            }
+                            pending_ends.send(&out, f.id, true).await?;
                         }
                     } else {
-                        out.send(Zeroizing::new(end(f.id, false))).await?;
+                        pending_ends.send(&out, f.id, false).await?;
                     }
                 }
                 3 => {
                     if let Some(stream) = streams.remove(&f.id) {
-                        stream.task.abort();
+                        stream.close(f.options & 2 != 0);
                     }
                 }
-                4 => {}
+                2 | 4 => {}
                 _ => unreachable!(),
             }
         }
@@ -440,6 +663,24 @@ mod tests {
     use proptest::prelude::*;
     use std::time::Duration;
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn reuse_cancels_only_the_rejected_ids_pending_end() {
+        let (out, mut frames) = mpsc::channel(3);
+        let mut pending = PendingEnds::default();
+        pending.send(&out, 1, true).await.unwrap();
+        pending.send(&out, 1, false).await.unwrap();
+        pending.send(&out, 2, true).await.unwrap();
+        pending.cancel(1);
+        pending.send(&out, 1, false).await.unwrap();
+        assert!(frames.try_recv().unwrap().stale());
+        for (id, failed) in [(2, true), (1, false)] {
+            let frame = frames.try_recv().unwrap();
+            assert!(!frame.stale());
+            assert_eq!(*frame.bytes, end(id, failed));
+        }
+        assert!(frames.try_recv().is_err());
+    }
 
     #[test]
     fn xudp_rotates_old_peers_and_rejects_unknown_sources() {
@@ -491,6 +732,8 @@ mod tests {
                         sender,
                         task,
                         generation,
+                        binding: Arc::default(),
+                        credit: Arc::new(Semaphore::new(QUEUE_BYTES)),
                     },
                 );
                 reap_stream(&mut streams, completion_id, completion_generation);
@@ -510,11 +753,16 @@ mod tests {
             .send(Upload {
                 target: None,
                 payload: Zeroizing::new(b"upload".to_vec()),
+                _credit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
             })
             .await
             .unwrap();
         drop(upload);
-        let (output, mut packets) = mpsc::channel(2);
+        let (sender, mut packets) = mpsc::channel(2);
+        let output = Output {
+            sender,
+            binding: Arc::default(),
+        };
         let destination = async {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -542,7 +790,7 @@ mod tests {
         let receiving = async {
             let mut response = Vec::new();
             while let Some(packet) = packets.recv().await {
-                response.extend_from_slice(&packet[8..]);
+                response.extend_from_slice(&packet.bytes[8..]);
             }
             assert_eq!(response, b"delayed response");
         };
@@ -566,6 +814,8 @@ mod tests {
                 sender,
                 task,
                 generation: 2,
+                binding: Arc::default(),
+                credit: Arc::new(Semaphore::new(QUEUE_BYTES)),
             },
         );
         reap_stream(&mut streams, 17, 1);

@@ -1,18 +1,24 @@
 # VLESS Encryption Rust
 
-独立 Rust 实现的 VLESS Encryption 核心，协议参照 Xray-core `v26.11.9`。支持 TCP、UDP、Mux、XUDP；另提供**实验性的 XTLS Vision（直连 TCP）**和 **REALITY + VLESS Encryption**，REALITY 可选 ML-DSA-65 证书证明。不启动或嵌入 Go Xray。客户端必须支持 VLESS Encryption 的 `encryption` 参数。
+独立 Rust 核心，支持 VLESS Encryption、TCP、UDP、Mux、XUDP 和 XHTTP packet-up。服务端不依赖 Go Xray。客户端须支持 `encryption` 参数。当前源码版本为 **0.4.0**，跟进 [Xray-core v26.12.31](https://github.com/XTLS/Xray-core/releases/tag/v26.12.31)。
 
-当前版本为 **0.3.19**。创建或查看节点时同时显示通用链接和 [v2rayN 专用链接](#在-v2rayn-中使用-xray-mux)，后者默认开启 128 路 Xray Mux。已有节点无需重建。升级会重启运行中的节点，建议避开长时间传输。
+| 菜单类型 | 节点 | 客户端复用 |
+| --- | --- | --- |
+| 1 | VLESS + ENC | 专用链接默认 128 路 Xray Mux |
+| 2 | VLESS + ENC + REALITY + Vision，可选 ML-DSA-65 | 同类型 1 |
+| 3 | [VLESS + ENC + XHTTP packet-up，经 Cloudflare Tunnel 回源](docs/XHTTP.md) | HTTP/2 XMUX，默认 `maxConnections=1` |
 
-0.3.11 降低了 TCP、UDP 和 Mux 的内存开销，缩短了 REALITY 重复连接的等待时间。0.3.12 改为全数字菜单，增加可选的整机 TCP 调优和出口整形。性能对照、客户端互通范围及限制见[服务端优化验证](docs/SERVER_PERFORMANCE.md)。
+**新增 XHTTP**。运行 `sudo venc` 选择 **1 → 1 → 3**，端口回车随机。将 Cloudflare Tunnel 的已发布域名指向菜单给出的 `http://127.0.0.1:随机端口`。客户端使用域名和 443，域名可先留空，之后用 **1 → 5** 补填。默认 Chrome + ECH，也可选 Firefox + ECH。Xray 26.12.31 的 Safari 预设需要关闭 ECH，SNI 可见。详见[配置步骤和故障排查](docs/XHTTP.md)。
 
-> 菜单提供两类节点，均使用 ML-KEM-768 + X25519 混合密钥交换，Encryption 认证固定为 ML-KEM-768。类型 1 为普通 Encryption，类型 2 为 REALITY + Vision，后者可选择额外 ML-DSA-65 证明（默认关闭）。历史版本已在 Windows localhost 对 Xray-core v26.11.9 完成 30 个官方客户端变体互通，并在 Debian 13 上通过 30 组组合互通及三种 systemd 节点访问 `www.nvidia.com`。ML-DSA-65 另覆盖正确 / 错误验证密钥。Vision 日志只观测到 downlink Direct 转换，uplink Direct 与完整 TLS 指纹等价并未证明。REALITY 仅在已测 TLS 目标形态下复刻 ServerHello / 初始记录特征，不是完整指纹等价、抗探测保证或安全审计。ML-DSA-65 大证书可能导致部分目标的记录长度无法匹配。其他公网目标、长时运行和独立安全审计仍待验证。
+**链式代理**。TCP Mux 增加空闲保活、阻塞子流隔离、结束帧与编号复用保护。通用链接和专用链接共用这些服务端处理。已有节点无需重建。升级会重启运行中的节点，建议避开长时间传输。性能对照见[服务端优化验证](docs/SERVER_PERFORMANCE.md)。
+
+REALITY 和 XTLS Vision 属于实验功能。已测目标的部分初始 TLS 记录可匹配，ML-DSA-65 大证书可能影响长度。互通结果不保证完整指纹等价或抗探测能力。
 
 独立 X25519 Encryption 认证已移除。保留的混合密钥交换遵循 Xray 的 `mlkem768x25519plus` 协议。REALITY 按自身协议使用 X25519 密钥。
 
 ## 一条命令安装，菜单中创建节点
 
-在使用 systemd 的 Linux 主机上以 root 执行：
+在使用 systemd 245 或更高版本的 Linux x86_64 或 ARM64 主机上，以 root 身份运行以下命令。主分支的安装脚本会下载对应的 [GitHub 正式版](https://github.com/x0fun1/vless-enc-script/releases/latest)。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main/install.sh)
@@ -20,8 +26,10 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 
 脚本下载对应架构的预编译核心和同版本部署包，校验 SHA-256，安装核心、服务模板、`venc` 和 IPv4 设置脚本，随后进入菜单。**安装本身不生成节点、UUID、密钥或客户端链接。** 服务器不需要 Rust/Cargo，不进行编译。
 
+从 0.3.19 升级时，运行 `sudo venc`，选择 **3 → 1**，核对版本后输入 **1**。升级会短暂重启运行中的节点，停用的节点保持停用。原有节点无需重新创建。安装后用 `vless-rust version` 检查版本，用 **1 → 1 → 3** 新建 XHTTP 节点。
+
 ```text
-VLESS+ENC 多节点管理 v0.3.19
+VLESS+ENC 多节点管理 v0.4.0
 1. 节点管理
 2. 服务与日志
 3. 系统维护
@@ -32,7 +40,7 @@ VLESS+ENC 多节点管理 v0.3.19
 
 | 主菜单 | 子菜单 |
 | --- | --- |
-| 1 节点管理 | 1 创建，2 查看信息和链接，3 删除指定节点，4 导出 Xray Mux 出站 |
+| 1 节点管理 | 1 创建，2 查看信息和链接，3 删除指定节点，4 导出 Xray 出站，5 自定义客户端域名和指纹并导出 |
 | 2 服务与日志 | 1 状态，2 日志，3 启动，4 停止，5 重启全部运行中的节点 |
 | 3 系统维护 | 1 更新并迁移旧节点，2 设置 IPv4 优先，3 TCP 测速与调优，4 卸载核心和全部节点 |
 
@@ -44,12 +52,12 @@ VLESS+ENC 多节点管理 v0.3.19
 
 | 分享链接 | 使用方法 |
 | --- | --- |
-| 通用链接 `vless://` | Shadowrocket 等客户端沿用原链接，按需在客户端开启 Mux。 |
-| v2rayN 专用链接 `v2rayn://outbound/` | 复制整条链接，在 v2rayN 主窗口按 **Ctrl + V** 导入。它会添加一个 Xray 自定义出站，默认每条 Mux 连接最多 128 路。 |
+| 通用链接 `vless://` | 类型 1、2 按需在客户端开启 Mux。类型 3 需客户端保留 `mode`、`path`、`host`、`extra` 及 TLS 参数。 |
+| v2rayN 专用链接 `v2rayn://outbound/` | 复制整条链接，在 v2rayN 主窗口按 **Ctrl + V** 导入。类型 1、2 默认每条 Mux 连接最多 128 路。类型 3 仅使用 XMUX。 |
 
 使用链式代理时，把新出站放到原来的落地位置，保留 SS 等前置节点。单独启用这个出站会直接连接落地。更新服务端不会自动替换客户端已保存的出站。两条链接均含登录凭据，请勿公开。
 
-专用链接已用 v2rayN 7.25.6 的解析器验证，内含 Xray 26.12.22 使用的 `settings.multiplex` 和 26.11.9 使用的 `mux`。新版内核提示忽略旧版字段属预期行为。如果客户端无法识别专用链接，仍可在菜单 **1 → 4** 导出 JSON，保存为私密文件后在 v2rayN 选择“添加自定义出站”并指定 Xray。节点地址、端口或凭据变化后需要重新导入。详见[链式代理互通检查](rust-core/README.md#不同前置协议与-vless--enc-落地)。
+两种链接已用 v2rayN 7.25.6 的解析器验证。类型 1、2 的专用出站同时包含 Xray 26.12.31 / 26.12.22 使用的 `settings.multiplex` 和 26.11.9 使用的 `mux`。新版内核提示忽略旧字段属预期行为。如果客户端无法识别专用链接，可在 **1 → 4** 导出 JSON，保存为私密文件后在 v2rayN 选择“添加自定义出站”并指定 Xray。**1 → 5** 可临时切换 REALITY 指纹，或为 XHTTP 设置已发布域名、连接地址和指纹。详见[链式代理互通检查](rust-core/README.md#不同前置协议与-vless--enc-落地)。
 
 ### SS 中转与 VLESS 多路复用
 
@@ -76,8 +84,9 @@ VLESS+ENC 多节点管理 v0.3.19
 
 - `1` 使用 VLESS + Encryption，回车默认选择此类型。
 - `2` 使用 VLESS + Encryption + Reality + XTLS Vision。
+- `3` 使用 VLESS + Encryption + XHTTP packet-up，配合同机 Cloudflare Tunnel 和边缘 TLS。
 
-两种节点均使用 ML-KEM-768 + X25519 混合密钥交换，Encryption 认证固定为 ML-KEM-768。
+三种节点均使用 ML-KEM-768 + X25519 混合密钥交换，Encryption 认证固定为 ML-KEM-768。
 
 菜单 **3 → 2** 会在使用 glibc 的 Linux 系统中设置 IPv4 优先级，同时保留 IPv6。脚本备份并保留原有 `gai.conf` precedence 规则，也支持通过 `sudo /usr/local/bin/prefer-ipv4 restore` 恢复。
 
@@ -93,7 +102,7 @@ VLESS+ENC 多节点管理 v0.3.19
 sudo venc
 ```
 
-安装参数 `--port`、`--host`、`--mode` 用于本次菜单会话中新节点的默认值。所有节点固定使用 ML-KEM-768 认证，`--auth` 仅接受 `mlkem768`。
+安装参数 `--port`、`--mode` 用于本次菜单会话中新节点的默认值。安装参数 `--host` 仅用于类型 1、2。类型 3 单独填写域名，避免把服务器公网地址写入分享链接。所有节点的 `--auth` 仅接受 `mlkem768`。
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main/install.sh) \
@@ -134,7 +143,7 @@ systemctl status vless-rust@node-<ID> --no-pager
 journalctl -u vless-rust@node-<ID> -f --no-pager
 ```
 
-服务以独立的 `vless-rust` 系统账户运行。请在云安全组和主机防火墙放行每个节点所选 TCP 端口。更新核心会保留配置及启用状态，并重启原来正在运行的节点，因此会短暂中断这些节点的现有连接；原来停止的节点不会被启动。
+服务以独立的 `vless-rust` 系统账户运行。类型 1、2 按需在云安全组和主机防火墙放行 TCP 端口。类型 3 使用本机回源端口，无需对公网开放。更新会重启原来正在运行的节点，保留配置及启用状态。原来停止的节点不会被启动。
 
 ## 局域网客户端与目标地址策略
 
@@ -155,10 +164,12 @@ python3 tools/regression.py
 python3 ../tests/regression.py
 ```
 
-官方客户端互通测试：
+在 `rust-core` 目录运行官方客户端互通测试。XHTTP 本地边缘测试另需 Go 1.25+ 和 OpenSSL 3。
 
 ```bash
-python3 tools/fetch_reference.py
+python3 tools/fetch_reference.py --version all
+python3 tools/xhttp_interop.py
+python3 tools/chain_interop.py --xray ../.build/reference/v26.12.31/xray --universal --protocol hy2 --idle 75
 python3 tools/interop.py --rust target/release/vless-rust
 python3 tools/interop.py --rust target/release/vless-rust --reality
 python3 tools/interop.py --rust target/release/vless-rust --reality --vision
@@ -166,4 +177,4 @@ python3 tools/interop.py --rust target/release/vless-rust --reality --vision --m
 python3 tools/regression.py
 ```
 
-基础互通测试使用 Xray-core v26.11.9，Mux 导出另测了 v26.12.22。Windows localhost 和 Debian 13 / `www.nvidia.com` 的结果不代表其他公网目标兼容或完整 fingerprint parity。2026-11-24 的 Debian 13 / systemd 实机记录对应 v0.3.1，尚未在 v0.3.19 上复测实机升级。核心尚未经过独立安全审计；实际验证记录见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)，审计缺口和报告流程见 [SECURITY.md](SECURITY.md)。仓库地图、Windows 前置条件和不可覆盖的版本发布流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+本轮在 Windows 回环网络上验证 Xray-core 26.11.9、26.12.22 和 26.12.31，并在 x86_64、ARM64 的 Debian 13 虚拟机中验证实际收发、systemd 安装和故障回滚。XHTTP 使用临时证书和本地测试边缘，未验证真实 Cloudflare 公网隧道。核心尚未经过独立安全审计。详见[验证记录](rust-core/VALIDATION.md)、[安全范围](SECURITY.md)和[开发维护](CONTRIBUTING.md)。

@@ -1016,6 +1016,227 @@ mod tests {
         assert!(server.read_some(&mut [0; 1]).await.is_err());
     }
 
+    fn mux_open(id: u8, port: u16, data: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0, 12, 0, id, 1, 1, 1];
+        frame.extend_from_slice(&port.to_be_bytes());
+        frame.extend_from_slice(&[1, 127, 0, 0, 1]);
+        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        frame.extend_from_slice(data);
+        frame
+    }
+
+    #[tokio::test]
+    async fn oversized_xudp_reply_cannot_break_the_shared_carrier() {
+        let (mut reader, mut writer, server_read, server_write) = pair(Algorithm::Aes).await;
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let limits = Limits {
+            allow_private_destinations: true,
+            ..Limits::default()
+        };
+        let budget = Arc::new(tokio::sync::Semaphore::new(2));
+        let server = crate::mux::serve(server_read, server_write, &limits, budget, None);
+        let client = async {
+            let mut open = mux_open(1, port, b"query");
+            open[6] = 2;
+            writer.write_all(&open).await.unwrap();
+            let mut question = [0; 5];
+            let (_, peer) = socket.recv_from(&mut question).await.unwrap();
+            assert_eq!(&question, b"query");
+            reader.read_exact(&mut [0; 2]).await.unwrap();
+            socket.send_to(&[1; 8193], peer).await.unwrap();
+            socket.send_to(&[2; 8192], peer).await.unwrap();
+            let mut header = [0; 16];
+            reader.read_exact(&mut header).await.unwrap();
+            assert_eq!(&header[..7], &[0, 12, 0, 1, 2, 1, 2]);
+            assert_eq!(&header[14..], &8192u16.to_be_bytes());
+            let mut data = vec![0; 8192];
+            reader.read_exact(&mut data).await.unwrap();
+            assert!(data.iter().all(|&b| b == 2));
+            writer.write_all(&[0, 4, 0, 1, 3, 0]).await.unwrap();
+            writer.shutdown().await.unwrap();
+        };
+        timeout(Duration::from_secs(5), async {
+            let (result, _) = tokio::join!(server, client);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mux_bad_destination_and_id_replacement_preserve_other_streams() {
+        let (mut reader, mut writer, server_read, server_write) = pair(Algorithm::Aes).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let limits = Limits {
+            allow_private_destinations: true,
+            ..Limits::default()
+        };
+        let budget = Arc::new(tokio::sync::Semaphore::new(4));
+        let server = crate::mux::serve(server_read, server_write, &limits, budget.clone(), None);
+        let client = async {
+            writer.write_all(&mux_open(1, port, b"a")).await.unwrap();
+            let (mut first, _) = listener.accept().await.unwrap();
+            reader.read_exact(&mut [0; 2]).await.unwrap();
+            let mut one = [0; 1];
+            first.read_exact(&mut one).await.unwrap();
+            assert_eq!(&one, b"a");
+            writer.write_all(&mux_open(2, port, b"b")).await.unwrap();
+            let (mut old, _) = listener.accept().await.unwrap();
+            old.read_exact(&mut one).await.unwrap();
+            assert_eq!(&one, b"b");
+            // A complete but invalid destination and body must not consume
+            // the next frame. Replacing ID 2 must not tear down ID 1.
+            let mut burst = mux_open(3, 0, b"discard");
+            burst.extend(mux_open(2, port, b"c"));
+            burst.extend_from_slice(&[0, 4, 0, 1, 2, 1, 0, 1, b'd']);
+            writer.write_all(&burst).await.unwrap();
+            let mut rejected = [0; 6];
+            reader.read_exact(&mut rejected).await.unwrap();
+            assert_eq!(rejected, [0, 4, 0, 3, 3, 2]);
+            let (mut new, _) = listener.accept().await.unwrap();
+            new.read_exact(&mut one).await.unwrap();
+            assert_eq!(&one, b"c");
+            first.read_exact(&mut one).await.unwrap();
+            assert_eq!(&one, b"d");
+            for (id, mut socket) in [(1, first), (2, new)] {
+                socket.write_all(&[id]).await.unwrap();
+                let mut reply = [0; 9];
+                reader.read_exact(&mut reply).await.unwrap();
+                assert_eq!(reply, [0, 4, 0, id, 2, 1, 0, 1, id]);
+                writer.write_all(&[0, 4, 0, id, 3, 0]).await.unwrap();
+            }
+            writer.shutdown().await.unwrap();
+        };
+        timeout(Duration::from_secs(5), async {
+            let (result, _) = tokio::join!(server, client);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+        assert_eq!(budget.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn mux_clean_end_does_not_discard_the_final_upload() {
+        let (mut reader, mut writer, server_read, server_write) = pair(Algorithm::ChaCha).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let limits = Limits {
+            allow_private_destinations: true,
+            ..Limits::default()
+        };
+        let server = crate::mux::serve(
+            server_read,
+            server_write,
+            &limits,
+            Arc::new(tokio::sync::Semaphore::new(2)),
+            None,
+        );
+        let client = async {
+            let mut burst = mux_open(1, port, b"first");
+            burst.extend_from_slice(&[0, 4, 0, 1, 2, 1, 0, 4, b'l', b'a', b's', b't']);
+            burst.extend_from_slice(&[0, 4, 0, 1, 3, 0]);
+            writer.write_all(&burst).await.unwrap();
+            reader.read_exact(&mut [0; 2]).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut data = Vec::new();
+            socket.read_to_end(&mut data).await.unwrap();
+            assert_eq!(data, b"firstlast");
+            writer.shutdown().await.unwrap();
+            assert!(reader.read_chunk(1).await.unwrap().is_empty());
+        };
+        timeout(Duration::from_secs(3), async {
+            let (result, _) = tokio::join!(server, client);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mux_tcp_pool_keeps_an_empty_carrier_reusable() {
+        let (mut reader, mut writer, server_read, server_write) = pair(Algorithm::Aes).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let limits = Limits {
+            allow_private_destinations: true,
+            mux_keepalive_secs: 1,
+            ..Limits::default()
+        };
+        let budget = Arc::new(tokio::sync::Semaphore::new(1));
+        let server = crate::mux::serve(server_read, server_write, &limits, budget, None);
+        let client = async {
+            writer.write_all(&mux_open(1, port, b"a")).await.unwrap();
+            let (mut first, _) = listener.accept().await.unwrap();
+            reader.read_exact(&mut [0; 2]).await.unwrap();
+            writer.write_all(&[0, 4, 0, 1, 3, 0]).await.unwrap();
+            let mut bytes = Vec::new();
+            first.read_to_end(&mut bytes).await.unwrap();
+            assert_eq!(bytes, b"a");
+            let mut ping = [0; 6];
+            reader.read_exact(&mut ping).await.unwrap();
+            assert_eq!(ping, [0, 4, 0, 0, 4, 0]);
+            writer.write_all(&mux_open(2, port, b"b")).await.unwrap();
+            let (mut second, _) = listener.accept().await.unwrap();
+            let mut data = [0];
+            second.read_exact(&mut data).await.unwrap();
+            assert_eq!(data, [b'b']);
+            writer.write_all(&[0, 4, 0, 2, 3, 0]).await.unwrap();
+            writer.shutdown().await.unwrap();
+        };
+        timeout(Duration::from_secs(5), async {
+            let (result, _) = tokio::join!(server, client);
+            result.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mux_keepalive_preserves_partial_frame_but_not_application_idle() {
+        let (mut reader, mut writer, server_read, server_write) = pair(Algorithm::Aes).await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let limits = Limits {
+            allow_private_destinations: true,
+            mux_keepalive_secs: 1,
+            idle_timeout_secs: 3,
+            ..Limits::default()
+        };
+        let server = crate::mux::serve(
+            server_read,
+            server_write,
+            &limits,
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            None,
+        );
+        let client = async {
+            let mut burst = mux_open(1, port, b"a");
+            burst.extend_from_slice(&[0, 4, 0]);
+            writer.write_all(&burst).await.unwrap();
+            let (mut socket, _) = listener.accept().await.unwrap();
+            reader.read_exact(&mut [0; 2]).await.unwrap();
+            let mut ping = [0; 6];
+            reader.read_exact(&mut ping).await.unwrap();
+            assert_eq!(ping, [0, 4, 0, 0, 4, 0]);
+            writer.write_all(&[1, 2, 1, 0, 1, b'b']).await.unwrap();
+            let mut bytes = [0; 2];
+            socket.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"ab");
+            // Keep both sockets alive beyond the application timeout.
+            let mut buffer = [0; 1];
+            let _ = socket.read(&mut buffer).await;
+        };
+        timeout(Duration::from_secs(7), async {
+            let (result, _) = tokio::join!(server, client);
+            assert!(result.unwrap_err().to_string().contains("idle timeout"));
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn mux_transport_fin_drains_queued_upload_and_delayed_response() {
         let (mut client_reader, mut client_writer, server_reader, server_writer) =

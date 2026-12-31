@@ -439,7 +439,7 @@ impl Activity {
         self.last
             .fetch_max(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
     }
-    fn last_forwarded_at(&self) -> Instant {
+    pub(crate) fn last_forwarded_at(&self) -> Instant {
         self.epoch + Duration::from_millis(self.last.load(Ordering::Relaxed))
     }
     async fn wait_idle_since(&self, duration: Duration, not_before: Instant) {

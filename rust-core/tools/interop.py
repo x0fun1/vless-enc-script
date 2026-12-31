@@ -1,4 +1,4 @@
-"""Real Xray-core v26.11.9 client -> independent Rust server, localhost only."""
+"""Real Xray-core v26.11.9 / v26.12.31 clients -> Rust server, localhost only."""
 import argparse
 import ast
 import base64
@@ -88,6 +88,7 @@ class TlsEcho(Echo):
 class ThreadTcp(socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 256  # don't let the echo fixture throttle concurrent dials
 
 class ThreadUdp(socketserver.ThreadingUDPServer):
     daemon_threads = True
@@ -258,11 +259,14 @@ def main():
     if args.mldsa65 and not args.reality:
         parser.error("--mldsa65 requires --reality")
     version = subprocess.check_output([str(args.reference), "version"], text=True, creationflags=CREATE_FLAGS)
-    assert version.startswith("Xray 26.11.9 "), version
+    legacy = version.startswith("Xray 26.11.9 ")
+    assert legacy or version.startswith("Xray 26.12.31 "), version
     rust_version = subprocess.check_output([str(args.rust), "version"], text=True, creationflags=CREATE_FLAGS).strip()
     rust_sha256 = hashlib.sha256(args.rust.read_bytes()).hexdigest()
     print(f"Rust binary: {args.rust} ({rust_version}; sha256={rust_sha256})", flush=True)
     output = ROOT / ".build/interop"
+    if not legacy:
+        output = output / "v26.12.31"
     output.mkdir(parents=True, exist_ok=True)
     report = []
     tls_context = None
@@ -277,7 +281,8 @@ def main():
             variants = [("mlkem768", args.appearance or "native", "aes", mux) for mux in quick_mux]
         else:
             variants = [("mlkem768", m, c, mux) for m in ("native", "xorpub", "random") for c in ("aes", "chacha") for mux in (False, True)]
-        if not args.quick:
+        # Only the legacy Mux object accepts a negative XUDP concurrency.
+        if not args.quick and legacy:
             variants += [("mlkem768", m, "aes", -1) for m in ("native", "xorpub", "random")]
         if args.relays_only:
             variants = [("relay8", m, c, False) for m in ("native", "xorpub", "random") for c in ("aes", "chacha")]
@@ -298,6 +303,7 @@ def main():
                 reality_link = None
                 if args.reality:
                     reality_args = [str(args.rust), "init", "--config", str(d / "reality.json"), "--host", "127.0.0.1", "--reality", "--server-name", "example.com", "--target", f"127.0.0.1:{tls_target}"]
+                    reality_args.extend(["--fingerprint", args.fingerprint])
                     if args.mldsa65:
                         reality_args.append("--mldsa65")
                     reality_link = subprocess.check_output(reality_args, text=True, creationflags=CREATE_FLAGS).strip()
@@ -311,16 +317,25 @@ def main():
                 user = {"id": uid, "encryption": keys["encryption"]}
                 if args.vision:
                     user["flow"] = "xtls-rprx-vision"
-                client = {"log": {"loglevel": "debug" if args.vision else "warning"}, "inbounds": [{"listen": "127.0.0.1", "port": socks, "protocol": "socks", "settings": {"udp": True}}], "outbounds": [{"protocol": "vless", "settings": {"address": "127.0.0.1", "port": node, **user}, "streamSettings": {"method": "raw", "security": "none"}, "mux": {"enabled": mux, "concurrency": 8}}]}
+                outbound = {"protocol": "vless", "settings": {"address": "127.0.0.1", "port": node, **user},
+                            "streamSettings": {"network": "tcp", "security": "none"}}
+                if legacy:
+                    outbound["mux"] = {"enabled": bool(mux), "concurrency": 8}
+                    if mux == -1:
+                        outbound["mux"] = {"enabled": False, "concurrency": -1, "xudpConcurrency": -1}
+                elif mux:
+                    outbound["settings"]["multiplex"] = {"maxInnerConns": 8}
+                client = {"log": {"loglevel": "debug" if args.vision else "warning"}, "inbounds": [
+                    {"listen": "127.0.0.1", "port": socks, "protocol": "socks", "settings": {"udp": True}}
+                ], "outbounds": [outbound]}
                 if reality_link:
                     query = urllib.parse.parse_qs(urllib.parse.urlsplit(reality_link).query)
-                    reality_settings = {"serverName": "example.com", "fingerprint": args.fingerprint, "publicKey": query["pbk"][0], "shortId": query["sid"][0], "spiderX": query.get("spx", ["/"])[0]}
+                    assert query["fp"] == [args.fingerprint]
+                    reality_settings = {"serverName": "example.com", "fingerprint": query["fp"][0], "publicKey": query["pbk"][0], "shortId": query["sid"][0], "spiderX": query.get("spx", ["/"])[0]}
                     if args.mldsa65:
                         reality_settings["mldsa65Verify"] = query["pqv"][0]
                         reality_settings["show"] = True
                     client["outbounds"][0]["streamSettings"].update({"security": "reality", "realitySettings": reality_settings})
-                if mux == -1:
-                    client["outbounds"][0]["mux"] = {"enabled": False, "concurrency": -1, "xudpConcurrency": -1}
                 (d / "client.json").write_text(json.dumps(client))
                 environment = os.environ.copy()
                 if cipher == "chacha":

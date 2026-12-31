@@ -96,6 +96,8 @@ pub struct Limits {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub strict_resume_limit: bool,
     pub max_mux_streams: usize,
+    pub mux_keepalive_secs: u64,
+    pub mux_queue_timeout_secs: u64,
     pub handshake_timeout_secs: u64,
     pub connect_timeout_secs: u64,
     pub idle_timeout_secs: u64,
@@ -115,6 +117,8 @@ impl Default for Limits {
             max_resumes_per_session: DEFAULT_RESUMES,
             strict_resume_limit: false,
             max_mux_streams: DEFAULT_MUX_STREAMS,
+            mux_keepalive_secs: 15,
+            mux_queue_timeout_secs: 2,
             handshake_timeout_secs: 15,
             connect_timeout_secs: 10,
             idle_timeout_secs: 900,
@@ -124,6 +128,62 @@ impl Default for Limits {
             keepalive_retries: 4,
             allow_private_destinations: false,
         }
+    }
+}
+
+// These are client presets. The Xray client selects the matching uTLS and
+// HTTP/2 profiles for its own version. No HTTP headers are forged at origin.
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Fingerprint {
+    #[default]
+    Chrome,
+    Firefox,
+    Safari,
+}
+
+impl Fingerprint {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Chrome => "chrome",
+            Self::Firefox => "firefox",
+            Self::Safari => "safari",
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::Chrome
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Xhttp {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_ech: bool,
+}
+
+impl Xhttp {
+    fn validate(&self) -> Result<()> {
+        let valid_path = self.path.strip_prefix('/').is_some_and(|tail| {
+            tail.is_empty()
+                || tail
+                    .strip_suffix('/')
+                    .unwrap_or(tail)
+                    .split('/')
+                    .all(|part| {
+                        !matches!(part, "" | "." | "..")
+                            && part
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+                    })
+        });
+        ensure!(
+            self.path.len() <= 256 && valid_path,
+            "invalid XHTTP path (use / and URL-safe path segments, max 256 bytes)"
+        );
+        Ok(())
     }
 }
 
@@ -137,6 +197,10 @@ pub struct Config {
     pub vision: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reality: Option<crate::reality::RealityConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xhttp: Option<Xhttp>,
+    #[serde(default, skip_serializing_if = "Fingerprint::is_default")]
+    pub fingerprint: Fingerprint,
     #[serde(default)]
     pub limits: Limits,
     #[serde(default)]
@@ -144,6 +208,40 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn set_client_options(
+        &mut self,
+        fingerprint: Option<Fingerprint>,
+        ech: Option<bool>,
+    ) -> Result<()> {
+        if let Some(fp) = fingerprint {
+            ensure!(
+                self.xhttp.is_some() || self.reality.is_some(),
+                "--fingerprint requires --xhttp or --reality"
+            );
+            self.fingerprint = fp;
+        }
+        if let Some(enabled) = ech {
+            self.xhttp
+                .as_mut()
+                .context("--ech/--no-ech require XHTTP")?
+                .no_ech = !enabled;
+        }
+        self.validate_client_options()
+    }
+
+    fn validate_client_options(&self) -> Result<()> {
+        ensure!(
+            self.fingerprint.is_default() || self.reality.is_some() || self.xhttp.is_some(),
+            "browser fingerprints require XHTTP or REALITY"
+        );
+        ensure!(
+            self.fingerprint != Fingerprint::Safari
+                || self.xhttp.as_ref().is_none_or(|http| http.no_ech),
+            "Xray 26.12.31 Safari lacks the ECH extension. Use chrome/firefox for ECH, or explicitly choose --no-ech for Safari (visible SNI)"
+        );
+        Ok(())
+    }
+
     // Explicit rekeying may read retired authentication keys. Validate the
     // resulting configuration before committing it or using it as a node.
     pub fn read(path: &Path) -> Result<Self> {
@@ -185,7 +283,9 @@ impl Config {
             (1..=256).contains(&l.max_mux_streams),
             "invalid max_mux_streams"
         );
+        ensure!(l.mux_keepalive_secs <= 86400, "invalid mux_keepalive_secs");
         for n in [
+            l.mux_queue_timeout_secs,
             l.handshake_timeout_secs,
             l.connect_timeout_secs,
             l.idle_timeout_secs,
@@ -203,6 +303,14 @@ impl Config {
             "invalid keepalive_retries"
         );
         EncryptionConfig::parse(&self.decryption)?;
+        if let Some(http) = &self.xhttp {
+            ensure!(
+                self.reality.is_none() && !self.vision,
+                "XHTTP packet-up cannot be combined with REALITY or Vision"
+            );
+            http.validate()?;
+        }
+        self.validate_client_options()?;
         if let Some(reality) = &self.reality {
             reality.validate()?;
         }

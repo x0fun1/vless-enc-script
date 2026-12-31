@@ -1,7 +1,9 @@
 * text=auto
+.gitattributes text eol=lf
 *.sh text eol=lf
 rust-core/venc text eol=lf
 *.rs text eol=lf
+*.go text eol=lf
 *.py text eol=lf
 *.yml text eol=lf
 *.toml text eol=lf

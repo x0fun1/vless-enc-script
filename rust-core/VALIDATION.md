@@ -1,5 +1,71 @@
 # 验证记录
 
+## 2026-12-31 · 0.4.0 发布前验证
+
+本轮使用 Rust 1.100.0 和锁定的依赖。Windows x86_64 release 核心的 SHA-256 为 `9401744a95f284cf36adfaebe84e7095d8979dd7f6aee0484b64b045eceb9659`。本节列出的哈希值用于区分本地测试构建。校验 GitHub Actions 构建的正式版时，请使用 [0.4.0 发布页](https://github.com/x0fun1/vless-enc-script/releases/tag/vless-rust-v0.4.0) 中对应的 `.sha256` 文件。
+
+### 链式代理与连接复用
+
+| 环节 | 实测结果 |
+| --- | --- |
+| 原生 VLESS + ENC | Xray 26.11.9、26.12.22、26.12.31 × 11 种前置 × 通用和专用两种配置 × Mux 开关，共 132 组通过。开启时 16 路并发拨号，保持 128 路 TCP 并逐条往返，前置与落地均只观察到一条承载连接。关闭时为 8 条。另测 256 KiB、TLS 和 UDP |
+| 目标阻塞 | 26.11.9、26.12.31 × 两种配置 × 11 种前置，共 44 组开启 Mux 的阻塞测试通过。目标停止读取后，只回收积压子流。检查阻塞期间及之后存活的流、新建流和实际承载连接计数 |
+| REALITY + Vision + ML-DSA-65 | 26.12.31 经 SS、Hysteria 2 和 TUIC 前置，三种浏览器指纹、两种配置、Mux 开关共 36 组通过，开启复用时也测了目标阻塞 |
+| 空闲复用 | 修复前在默认 Hysteria 2 前置复现约 30 秒断开。修复后 26.11.9 和 26.12.31 的两种配置均能空闲 130 秒，继续使用原流并在同一承载连接上新建流。没有给前置添加 QUIC 保活参数 |
+| 其他兼容性 | Mihomo 1.19.25 经 sing-box 的四种前置通过，未开启 smux。v2rayN 7.25.6 本地解析库对五组专用出站逐项比对 JSON，另对五条通用链接解析并重新导出，核对地址、凭据和传输参数。未操作 GUI 或替换用户配置 |
+
+11 种前置包括 Xray 原生 SS、Trojan TCP / WebSocket、VMess TCP / WebSocket、VLESS TLS 和 Hysteria 2，另有 sing-box 1.13.12 桥接的 AnyTLS、Hysteria、Hysteria 2 和 TUIC。通用链接按各版 Xray 支持的方式在测试客户端开启 Mux，专用链接实际解析内嵌的出站对象。原生 TCP 与 REALITY 另跑过两版官方客户端的 174 组互通，包括加密外观、密码算法、Vision、不同浏览器和八层中继。
+
+### XHTTP packet-up
+
+使用 [Xray-core v26.12.31](https://github.com/XTLS/Xray-core/releases/tag/v26.12.31) 的实际客户端、本地临时证书、DNS HTTPS 记录和 Go 测试边缘。先校验通用链接、v2rayN 内嵌出站与 JSON 一致，再把测试用解析器改为回环 h2c，限制客户端只信任临时证书。记录客户端发来的首个 HTTP/2 SETTINGS 帧、User-Agent、Host、TLS SNI、ALPN 及 ECH 接受结果。边缘通过 HTTP/1.1 转发给独立 Rust 进程。
+
+| 浏览器 | SETTINGS 顺序与值 | 边缘确认 |
+| --- | --- | --- |
+| Chrome | `1=65536 2=0 4=6291456 6=262144` | ECH 已接受 |
+| Firefox | `1=65536 2=0 4=131072 5=16384` | ECH 已接受 |
+| Safari | `2=0 3=100 4=2097152 9=1` | 显式关闭 ECH，SNI 可见 |
+
+- 三种指纹各测直连和 11 种前置，共 36 组通过。每组 32 路并发拨号，保持 128 路逻辑连接，另测 2,100,000 字节回显、TLS 和 UDP。默认配置只观察到一条客户端到边缘的 HTTP/2 连接。
+- 三种指纹分别经 SS、Hysteria 2 前置空闲 135 秒，均能继续使用原连接。将 Hysteria 2 上的 XMUX 请求轮换阈值缩至 12，三种指纹都观察到连接轮换且既有流仍能收发。
+- 重试首个 POST，暂扣首个大包直到同一会话后发的大包先被回源端接受。三种指纹分别经过直连和 11 种前置，36 组均通过 128 路复测。另在 Hysteria 2 上叠加连接轮换，三种指纹均能保持既有流。
+- 26.11.9 和 26.12.22 的三种指纹分别测试直连与 SS，共 12 组通过。旧版客户端的 HTTP/2 设置和 User-Agent 与最新版不同。26.12.31 的 Safari 预设强制搭配 ECH 时，客户端报缺少 EncryptedClientHello 扩展，导出器因此要求明确关闭 ECH。
+
+以上仅验证所列字段和协议互通。真实 Cloudflare 域名、公共 DoH、访问策略、隧道超时和运营商网络没有参与回环测试。浏览器预设由客户端内核实现。上游物理连接中断后，原有 TCP 流仍需要应用重连。部署步骤见 [Cloudflare Tunnel 配置指南](../docs/XHTTP.md)。
+
+### 构建和回归
+
+- Windows 通过 109 项 Rust 测试，另单独运行默认忽略的缓存基准。通过格式检查、全目标 Clippy 零警告、Bash 语法、Python 编译、Go vet、工作流 YAML 解析和 23 项预期结果的约束检查。
+- CLI 回归在 Windows 上通过 30 项，Unix 属组权限测试跳过。安装与菜单回归通过 37 项，TCP 调优通过 16 项。菜单测试包含实际 release 核心和模拟的系统管理命令。
+- 两个锁文件的依赖公告扫描范围见 [SECURITY.md](../SECURITY.md)。本轮没有独立安全审计。
+
+### Linux 服务与权限
+
+使用 cargo-zigbuild 交叉构建两个 glibc 2.35 目标，在本地 QEMU 11.2 的无磁盘 Debian 13 虚拟机中运行。系统使用 Linux 6.12.117、systemd 257.13，仅启用回环网络。两个架构上的核心 SHA-256 如下。
+
+| 架构 | SHA-256 |
+| --- | --- |
+| x86_64 | `5bb343b2935614ce8dd367e13d8c6df40b7599884fcc2f0226c90fcc3379673f` |
+| aarch64 | `98befedb4652c0bd2d72b667de71f818d66e11283de0a0bad0155d43d761bbf9` |
+
+- 两个架构分别通过全部 31 项 CLI 回归，包括配置替换的 UID、GID 与权限、并发初始化、原生 SS 链式连接和连续 1,030 次会话恢复。另用对应架构的 Xray 26.12.31 验证三种 XHTTP 浏览器预设的直连、SS 前置和 POST 重试乱序，使用两种导出配置验证 SS 前置的 Mux 开关。
+- 分别解包本地测试包，校验 SHA-256，使用 `install.sh --binary` 和真实 systemd 创建、启用、停止及重新安装 XHTTP 节点。验证随机端口仅监听回环、节点进程使用 `vless-rust` 账户、配置为 `root:vless-rust` 和 `0640`。临时导出不改变服务 PID、配置和已保存的链接。停用的节点仍保留端口。
+- 首次安装测试复现了停止模板实例后 systemd 将其卸载，导致无条件执行 `reset-failed` 失败、升级误回滚。修正后两种架构均可重装并继续处理 GET 和 POST。再让测试包副本中的新服务启动失败，确认回滚恢复原服务模板、配置、链接和可用的回源服务。
+- 由 `c5aa3d88a31a23b415ab9cd7cffe7416565482f4` 构建 0.3.19，在两个架构各创建一个运行中的 TCP 节点、一个运行中的 REALITY + Vision + ML-DSA-65 节点和一个停用的 TCP 节点。注入启动故障时，旧核心、菜单、服务模板与运行状态均恢复。随后正常升级到 0.4.0，三个节点的配置、保存地址和链接逐字节一致，原有监听及停用状态不变。再创建 Firefox + ECH 的 XHTTP 节点，检查本机 HTTP 回源和旧节点可同时运行。升级会重启运行中的服务，测试没有要求保留跨重启的 TCP 会话。
+
+在 `rust-core` 目录构建 release 并按 [复测说明](README.md#验证与复测) 准备参考客户端后，可复测重点场景。以下为 Linux 命令，使用 Windows 时给客户端路径加 `.exe`。全部前置还需提供 `--sing-box` 和对应的程序路径。
+
+```bash
+xray=../.build/reference/v26.12.31/xray
+python3 tools/chain_interop.py --xray "$xray" --streams 128 --parallel 16
+python3 tools/chain_interop.py --xray "$xray" --protocol hy2 --streams 16 --stall --universal
+python3 tools/chain_interop.py --xray "$xray" --protocol hy2 --streams 16 --idle 130
+python3 tools/xhttp_interop.py --route direct --route ss --route hy2 --streams 128 --parallel 32
+python3 tools/xhttp_interop.py --route hy2 --rotate 12 --reorder --streams 40 --parallel 8
+```
+
+## 历史版本
+
 2026-12-13 的 v0.3.11 性能对照在更新版本号前完成，按 SHA-256 区分程序。服务端性能、资源用量和互通结果见[本轮验证](../docs/SERVER_PERFORMANCE.md)。
 
 本文保留各轮验证的日期与源码范围。2026-11-25 未发布安全候选的结果见文末；历史发布结果不代表当前工作树已经在相同环境复测。

@@ -1,6 +1,6 @@
 # 开发与仓库维护
 
-当前包版本为 **0.3.19**。实际执行过的检查及平台限制见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)。历史 Debian / systemd 结果适用于文中记录的源代码和二进制。
+当前包版本为 **0.4.0**。实际执行过的检查及平台限制见 [rust-core/VALIDATION.md](rust-core/VALIDATION.md)。历史 Debian / systemd 结果适用于文中记录的源代码和二进制。
 
 ## 仓库地图
 
@@ -23,7 +23,8 @@
 - 安装 Python **3.10 或更新版本**；互通、CLI 及部署回归使用标准库，SMT 模型检查需要开发依赖 `z3-solver==4.15.4.0`。以下命令用 `python`，Linux 可改为 `python3`。
 - Windows 部署回归需要 Git for Windows 的 Git Bash。测试会选择实际的 MSYS Bash，并为模拟命令设置 PATH；Linux 需要 Bash。
 - REALITY / Vision TLS 互通需要 PATH 中的 OpenSSL，支持 `req -addext` 和 `x509 -copy_extensions`；可使用 OpenSSL 3。
-- 官方参考下载器固定 **Xray-core v26.11.9** 及资产 SHA-256，当前支持 Windows / Linux x86_64；不把生产服务所用 Xray 当作测试依赖。
+- 官方参考下载器固定 **Xray-core v26.11.9 和 v26.12.31** 及各自的资产 SHA-256，支持 Windows / Linux x86_64。默认保留旧版路径，`--version all` 另将新版放到 `.build/reference/v26.12.31/`。
+- `xhttp_interop.py` 需要 OpenSSL 3 和 Go 1.25+ 来运行独立的本地 HTTP/2、ECH 和 DNS 测试边缘。该程序只监听回环地址，使用临时凭据，不修改系统证书库。生产核心和安装包不依赖 Go。
 
 Windows PowerShell 可按实际安装位置设置 PATH，先确认工具能被发现：
 
@@ -43,7 +44,7 @@ cargo +1.100.0 fmt --manifest-path rust-core/Cargo.toml -- --check
 cargo +1.100.0 test --manifest-path rust-core/Cargo.toml --locked
 cargo +1.100.0 clippy --manifest-path rust-core/Cargo.toml --locked --all-targets -- -D warnings
 cargo +1.100.0 build --manifest-path rust-core/Cargo.toml --release --locked
-python rust-core/tools/fetch_reference.py
+python rust-core/tools/fetch_reference.py --version all
 python rust-core/tools/regression.py
 python tests/regression.py
 python tests/tcp_tuning.py
@@ -68,6 +69,10 @@ python rust-core/tools/interop.py --rust rust-core/target/release/vless-rust.exe
 python rust-core/tools/interop.py --rust rust-core/target/release/vless-rust.exe --vision
 python rust-core/tools/interop.py --rust rust-core/target/release/vless-rust.exe --reality --vision
 python rust-core/tools/interop.py --rust rust-core/target/release/vless-rust.exe --quick --reality --vision --mldsa65 --appearance random
+python rust-core/tools/interop.py --reference .build/reference/v26.12.31/xray.exe --reality --vision --fingerprint firefox
+python rust-core/tools/chain_interop.py --xray .build/reference/v26.12.31/xray.exe --protocol hy2 --streams 16 --idle 75 --stall --universal
+python rust-core/tools/xhttp_interop.py --streams 16
+python rust-core/tools/xhttp_interop.py --route hy2 --streams 16 --rotate 12
 ```
 
 互通脚本默认使用 release 二进制；显式指定 `--rust` 便于复核。运行时会输出二进制路径、版本和 SHA-256，并按 suite 保存结果及 metadata，便于确认结果对应的程序。

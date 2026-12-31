@@ -2,13 +2,15 @@
 
 ## Current assurance status
 
-As of 2026-11-25, vless-rust has **not received an independent third-party security audit or penetration test**. Passing tests, Clippy, dependency-advisory scans, and maintainer code review are not substitutes. Do not describe the core as independently audited or treat this document as an audit certificate.
+The 0.4.0 source tree has **not received an independent third-party security audit or penetration test**. The [validation record](rust-core/VALIDATION.md) identifies the tests and their limits.
 
-The published v0.3.1 functional baseline is source commit `139f908ab1536bbf10ca8a10f658133cbfe0049b`; release provenance is recorded at `b466bf7e51fbf9045826ebbad41972e15bffd14d`. The 2026-11-25 security candidate's implementation and CI fixes are frozen at `87c9381e3409164bb48a0515b78e74694ce896d8` on `security/vision-fragment-eof`; subsequent documentation commits record its scope. These additional fixes have not been released. Package metadata still says 0.3.1, so use the source revision and validation scope to identify a build.
+The historical v0.3.1 functional baseline is source commit `139f908ab1536bbf10ca8a10f658133cbfe0049b`, with release provenance at `b466bf7e51fbf9045826ebbad41972e15bffd14d`. The 2026-11-25 security candidate's implementation and CI fixes were frozen at `87c9381e3409164bb48a0515b78e74694ce896d8` on `security/vision-fragment-eof`. Both builds used 0.3.1 package metadata at the time.
 
 The project implements authentication, key derivation, encrypted records, VLESS parsing, TLS/REALITY handshake shaping, Vision framing, DNS resolution, and network forwarding. The experimental REALITY/Vision paths have a substantially larger review surface than the baseline Encryption path. In particular, target-derived TLS shaping has only been tested against specific local and NVIDIA TLS profiles; it is not full fingerprint parity or an anti-detection guarantee.
 
 ## Checks performed
+
+On 2026-12-31, the 0.4.0 dependency updates included `serde_json` 1.0.157 and `curve25519-dalek` 4.1.4. Both lockfiles passed advisory scans with RustSec database commit `6aaad571bbeecb7ecc298d5f60e29ee591834288` (1,712 advisories, 146 application packages and 134 vendored rustls packages). These checks used `cargo audit --no-fetch --no-yanked` with no advisory exclusions. They cover known dependency advisories only.
 
 The 2026-11-24 maintainer validation recorded in [rust-core/VALIDATION.md](rust-core/VALIDATION.md) includes:
 
@@ -25,6 +27,9 @@ On 2026-11-25, official cargo-audit 0.23.0 scanned both lockfiles using RustSec 
 
 ## Operational guidance
 
+- XHTTP packet-up accepts HTTP/1.1 from a local tunnel connector. Keep the origin on loopback and keep its port out of public firewall rules. A connector in a separate network namespace needs explicit access to the listener. TLS and ECH terminate at the edge, which can see HTTP metadata. The Rust core checks the inner VLESS Encryption session and applies the same destination policy as direct TCP. A random path and padding provide no authentication.
+- Treat both link formats and exported JSON as credentials. Confirm the client preserves ECH and verifies the published hostname. The Xray 26.12.31 Safari profile requires an explicit opt-out from ECH and exposes the SNI. See the [XHTTP deployment guide](docs/XHTTP.md).
+- The 0.4.0 HTTP parser, session table, reordering and Mux changes extend the review surface beyond the historical checks above. The loopback tests do not cover a public Cloudflare account or an independent security review.
 - Keep configuration files, Encryption keys, REALITY private keys, and optional ML-DSA seeds private. Share only generated client links and public verification parameters.
 - Use a current supported Rust toolchain and keep OS certificate roots and system time updated.
 - Do not enable `allow_private_destinations` on an Internet-facing service unless required and understood.

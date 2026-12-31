@@ -2,9 +2,9 @@
 set -Eeuo pipefail
 umask 077
 
-SCRIPT_VERSION="v26.11.26-rust"
-CORE_VERSION="0.3.19"
-CORE_REFERENCE="Xray-core v26.11.9"
+SCRIPT_VERSION="v26.12.31-rust"
+CORE_VERSION="0.4.0"
+CORE_REFERENCE="Xray-core v26.12.31"
 BUILD_ROOT=/usr/local/lib/vless-rust-build
 WORK_DIR=''
 usage() {
@@ -13,7 +13,7 @@ VLESS Encryption Rust installer ${SCRIPT_VERSION}
 
 Usage: sudo bash install.sh [options]
   --port PORT       Default port for this menu session (otherwise random 10000-60000)
-  --host HOST       Public IP/hostname for new nodes (auto-detected if omitted)
+  --host HOST       Public IP/hostname for direct nodes (auto-detected if omitted)
   --auth MODE       mlkem768 (ML-KEM-768 authentication, default and only mode)
   --mode MODE       native, xorpub, or random (default: native)
   --no-menu         Install/update only; do not open the interactive menu
@@ -21,6 +21,7 @@ Usage: sudo bash install.sh [options]
 
 Installs the independent Rust core, then opens the venc multi-node menu.
 No node or client link is created until you choose Create node.
+XHTTP packet-up uses a local HTTP origin for a manually configured Cloudflare Tunnel.
 Supports VLESS Encryption and experimental REALITY + XTLS Vision over direct TCP, with optional ML-DSA-65 certificate proof. All nodes are ML-KEM-768-authenticated and use ML-KEM-768 + X25519 hybrid key exchange. Target-derived TLS shaping is limited and does not provide full fingerprint parity.
 EOF
 }
@@ -81,7 +82,8 @@ binary=$WORK_DIR/vless-rust
 download_verified "vless-rust-linux-${asset_arch}" "$binary"
 chmod 0755 "$binary"
 [[ "$("$binary" version)" == "vless-rust $CORE_VERSION reference $CORE_REFERENCE" ]] || fail 'Downloaded core version/protocol reference does not match.'
-[[ "$("$binary" capabilities)" == *reality-experimental* ]] || fail 'Downloaded core lacks the required REALITY capability.'
+capabilities=$("$binary" capabilities)
+[[ "$capabilities" == *reality-experimental* && "$capabilities" == *xhttp-packet-up* ]] || fail 'Downloaded core lacks REALITY or XHTTP support.'
 # Versioned deployment bundle avoids using an old, pinned single-node installer
 # or mixing a newer menu with an older core.
 archive=$WORK_DIR/deploy.tar.gz
