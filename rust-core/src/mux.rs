@@ -66,6 +66,18 @@ impl Outbound {
             .as_ref()
             .is_some_and(|b| b.closed.load(Ordering::Acquire))
     }
+
+    fn written(self, activity: &Activity) {
+        if let Some(binding) = self.binding {
+            if self.terminal {
+                // A child can expire on the same tick as its carrier. Its
+                // END acknowledges retirement, not more application traffic.
+                binding.retired.notify_one();
+            } else {
+                activity.touch();
+            }
+        }
+    }
 }
 
 // Rejections and unknown-stream replies don't have a worker. Tag those
@@ -89,7 +101,7 @@ impl PendingEnds {
             out.send(Outbound {
                 bytes: Zeroizing::new(end(id, error)),
                 binding: Some(binding),
-                terminal: false,
+                terminal: true,
             })
             .await?;
         }
@@ -446,12 +458,7 @@ pub async fn serve(
                 continue;
             }
             writer.write_all(&packet.bytes).await?;
-            if let Some(binding) = packet.binding {
-                activity.touch();
-                if packet.terminal {
-                    binding.retired.notify_one();
-                }
-            }
+            packet.written(&activity);
         }
         writer.shutdown().await
     };
@@ -663,6 +670,38 @@ mod tests {
     use proptest::prelude::*;
     use std::time::Duration;
     use tokio::time::timeout;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_data_writes_renew_the_carrier_idle_deadline() {
+        let activity = Activity::new();
+        let (sender, mut queue) = mpsc::channel(2);
+        let output = Output {
+            sender,
+            binding: Arc::default(),
+        };
+        tokio::time::advance(Duration::from_secs(1)).await;
+        output
+            .send(Zeroizing::new(response(1, b"data", None)), false)
+            .await
+            .unwrap();
+        queue.recv().await.unwrap().written(&activity);
+        let last_data = activity.last_forwarded_at();
+        assert_eq!(last_data, Instant::now());
+
+        // Reproduce the child timeout winning the race with the carrier
+        // timer. Its END must wake the child without starting a new window.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        let end_sent = output.send(Zeroizing::new(end(1, true)), true);
+        let write_end = async { queue.recv().await.unwrap().written(&activity) };
+        let (result, ()) = tokio::join!(end_sent, write_end);
+        result.unwrap();
+        assert_eq!(activity.last_forwarded_at(), last_data);
+        let mut pending = PendingEnds::default();
+        pending.send(&output.sender, 2, true).await.unwrap();
+        queue.recv().await.unwrap().written(&activity);
+        Outbound::control(KEEPALIVE.to_vec()).written(&activity);
+        assert_eq!(activity.last_forwarded_at(), last_data);
+    }
 
     #[tokio::test]
     async fn reuse_cancels_only_the_rejected_ids_pending_end() {

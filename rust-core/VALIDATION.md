@@ -4,6 +4,12 @@
 
 本轮使用 Rust 1.100.0 和锁定的依赖。Windows x86_64 release 核心的 SHA-256 为 `9401744a95f284cf36adfaebe84e7095d8979dd7f6aee0484b64b045eceb9659`。本节列出的哈希值用于区分本地测试构建。校验 GitHub Actions 构建的正式版时，请使用 [0.4.0 发布页](https://github.com/x0fun1/vless-enc-script/releases/tag/vless-rust-v0.4.0) 中对应的 `.sha256` 文件。
 
+### 发布检查中发现的 Mux 计时问题
+
+首次 [Actions 检查](https://github.com/x0fun1/vless-enc-script/actions/runs/52968188989) 中，x86_64 的保活测试超时，发布步骤跳过。子流空闲计时器先到期时，写出 END 帧会把承载连接的空闲时间再延长一轮。使用 Tokio 可控时钟复现后，改为只有下行数据写入才刷新计时，结束帧仍通知对应子流完成退出。
+
+修复后的 Windows 构建 SHA-256 为 `3e82d66061cdec876ee78d9eaaa528d757db9d99d9fbfe55f1a32110d4dca6cd`。新增的确定性回归修复前失败，修复后 110 项常规测试全部通过。原保活测试保留原有 7 秒超时，单独连续复测 60 次均通过。下文记录的是首次构建的验证范围。
+
 ### 链式代理与连接复用
 
 | 环节 | 实测结果 |
