@@ -2,7 +2,7 @@
 
 ## Current assurance status
 
-The 0.4.0 source tree has **not received an independent third-party security audit or penetration test**. The [validation record](rust-core/VALIDATION.md) identifies the tests and their limits.
+The 0.4.1 source tree has **not received an independent third-party security audit or penetration test**. The [validation record](rust-core/VALIDATION.md) identifies the tests and their limits.
 
 The historical v0.3.1 functional baseline is source commit `139f908ab1536bbf10ca8a10f658133cbfe0049b`, with release provenance at `b466bf7e51fbf9045826ebbad41972e15bffd14d`. The 2026-11-25 security candidate's implementation and CI fixes were frozen at `87c9381e3409164bb48a0515b78e74694ce896d8` on `security/vision-fragment-eof`. Both builds used 0.3.1 package metadata at the time.
 

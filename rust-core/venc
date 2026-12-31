@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 umask 077
 
-VENC_VERSION="0.4.0"
+VENC_VERSION="0.4.1"
 
 # VENC_ROOT is useful for isolated regression tests; production defaults to /.
 PREFIX=${VENC_ROOT:-}
@@ -20,8 +20,8 @@ UNIT=$PREFIX/etc/systemd/system/vless-rust.service
 TEMPLATE=$PREFIX/etc/systemd/system/vless-rust@.service
 NODE_IDS=()
 SELECTED=''
-INPUT_TIMEOUT_SECONDS=${VENC_INPUT_TIMEOUT_SECONDS:-20}
-[[ "$INPUT_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] || INPUT_TIMEOUT_SECONDS=20
+INPUT_TIMEOUT_SECONDS=${VENC_INPUT_TIMEOUT_SECONDS:-}
+[[ "$INPUT_TIMEOUT_SECONDS" =~ ^[1-9][0-9]*$ ]] || INPUT_TIMEOUT_SECONDS=90
 
 fail() { printf '错误: %s\n' "$*" >&2; }
 read_prompt() {
@@ -171,31 +171,41 @@ show_node_info() {
             printf '当前链接含占位域名。请在客户端替换地址、SNI、Host，或用 1 → 5 重新导出。\n'
         fi
         if [[ "$link" == *'&ech='* ]]; then
-            printf '已配置 ECH，请确认客户端支持且域名的 HTTPS 记录提供 ECH。\n'
+            printf 'ECH 需要客户端能访问 DoH，并从已发布域名的 HTTPS 记录取得配置。查询超时可用 1 → 5 另选 DoH。\n'
         else
             printf '此链接未启用 ECH，TLS SNI 可见。\n'
         fi
-        printf '\n通用节点链接（请核对客户端支持 ENC、XHTTP 及链接中的 TLS 选项）\n%s\n' "$link"
-        printf '\nv2rayN 专用链接（XHTTP XMUX 单连接，请勿再开 TCP Mux）\n'
+        printf '流控（flow）留空，不启用 Vision。仅使用 XHTTP 的 XMUX，不叠加 TCP Mux。\n'
     else
-        printf '\n通用节点链接（Shadowrocket 等）\n%s\n' "$link"
-        printf '\nv2rayN 专用链接（Xray Mux，默认 128 路）\n'
+        printf '需要 TCP Mux 时请在客户端启用，或用 1 → 4 导出 Xray 出站 JSON。\n'
     fi
-    "$CORE" v2rayn-link --config "$directory/config.json" --host "$host" "$@" || {
-        fail '无法生成 v2rayN 专用链接，请检查核心版本和节点地址。'
-        return 1
-    }
-    printf '复制整条专用链接，在 v2rayN 主窗口按 Ctrl+V 导入。两条链接均含凭据，请勿公开。\n'
+    printf '\n通用节点链接（含凭据，请勿公开）\n%s\n' "$link"
 }
 choose_fingerprint() {
-    local transport=$1 choice
+    local transport=$1 choice resolver
     local -n selected_options=$2
     if [[ "$transport" == xhttp ]]; then
         printf '1. Chrome + ECH（默认）\n2. Firefox + ECH\n3. Safari（关闭 ECH，SNI 可见）\n'
+        printf '4. Chrome + ECH（另选 DoH）\n5. Firefox + ECH（另选 DoH）\n'
+        printf '1、2 沿用节点的 DoH，默认 https://doh.pub/dns-query。\n'
     else
         printf '1. Chrome（默认）\n2. Firefox\n3. Safari\n'
     fi
     read_prompt '客户端浏览器指纹 [1]: ' choice || return 1
+    if [[ "$transport" == xhttp && ( "$choice" == 4 || "$choice" == 5 ) ]]; then
+        printf '所选解析器会收到已发布域名的 HTTPS 记录查询，请选择客户端可访问且信任的服务。\n'
+        printf '1. https://doh.pub/dns-query（默认）\n2. https://1.1.1.1/dns-query\n3. https://dns.alidns.com/dns-query\n'
+        read_prompt '输入序号或完整 HTTPS DoH 地址（不要包含凭据）: ' resolver || return 1
+        case "$resolver" in
+            1) resolver=https://doh.pub/dns-query ;;
+            2) resolver=https://1.1.1.1/dns-query ;;
+            3) resolver=https://dns.alidns.com/dns-query ;;
+            https://?*) ;;
+            *) fail '无效的 DoH 选项。'; return 1 ;;
+        esac
+        selected_options+=(--ech-dns "$resolver")
+        if [[ "$choice" == 4 ]]; then choice=1; else choice=2; fi
+    fi
     case "${choice:-1}" in
         1) selected_options+=(--fingerprint chrome) ;;
         2) selected_options+=(--fingerprint firefox) ;;
@@ -579,7 +589,7 @@ main() {
     if [[ ! -t 0 && -t 1 && -r /dev/tty ]]; then exec </dev/tty; fi
     while true; do
         case "$section" in
-            1) printf '\n节点管理\n1. 创建节点\n2. 查看节点信息和链接\n3. 删除指定节点\n4. 导出 Xray 出站（v2rayN）\n5. 自定义客户端域名和浏览器指纹并导出\n' ;;
+            1) printf '\n节点管理\n1. 创建节点\n2. 查看节点信息和链接\n3. 删除指定节点\n4. 导出 Xray 出站（v2rayN）\n5. 自定义客户端域名、浏览器指纹和 ECH 解析器并导出\n' ;;
             2) printf '\n服务与日志\n1. 查看节点状态\n2. 查看节点日志\n3. 启动指定节点\n4. 停止指定节点\n5. 重启所有运行中的节点\n' ;;
             3) printf '\n系统维护\n1. 更新脚本并迁移旧版节点\n2. 设置 IPv4 优先（保留 IPv6）\n3. TCP 测速与调优\n4. 卸载核心和全部节点\n' ;;
             '')

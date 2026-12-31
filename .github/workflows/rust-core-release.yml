@@ -100,6 +100,7 @@ jobs:
           Regression.test_configure_preserves_service_group_read_access
           Regression.test_xray_outbound_preserves_credentials_and_mux_formats
           Regression.test_xhttp_origin_and_client_exports
+          Regression.test_xhttp_ech_resolver_is_consistent_across_client_exports
           Regression.test_xhttp_invalid_options_never_write
           Regression.test_xhttp_http1_origin_session_limits_and_cleanup
           Regression.test_xhttp_full_queue_delays_only_its_own_request_body
@@ -172,13 +173,14 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "vless-rust $PACKAGE_VERSION" \
-            --notes "新增 XHTTP packet-up 回源和链式代理稳定性修复
+            --notes "XHTTP 默认使用 doh.pub 解析 ECH
 
-          - 运行 sudo venc 选择 1 → 1 → 3，新建 VLESS + ENC + XHTTP。手动将 Cloudflare Tunnel 已发布域名指向菜单显示的本机 HTTP 回源端口。客户端默认使用 443 和 XMUX 单连接。
-          - 使用 Xray 26.12.31 获取对应的浏览器 HTTP/2 特征。默认 Chrome + ECH，可选 Firefox + ECH。Safari 需关闭 ECH，真实 SNI 可见。
-          - 选择 1 → 5 临时指定域名、连接地址和指纹，导出通用链接、v2rayN 专用链接和 JSON。请保管好这些凭据。
-          - 普通 TCP 和 REALITY 的 Mux 增加跨前置保活、阻塞子流隔离和编号复用保护。原有节点无需重建。
-          - 修复 systemd 卸载已停止的节点实例时，安装器误判升级失败并回滚的问题。
+          - 新建 XHTTP 节点和重新导出链接时，默认使用 https://doh.pub/dns-query。已有的自定义解析器和关闭 ECH 的设置保持不变。
+          - 从 0.4.0 升级后，已导入的客户端和历史 link.txt 不会自动更新。请通过 1 → 2 重新获取链接并导入。若已自定义 CDN 地址，可仅修改客户端 ECH 地址。
+          - 创建和查看节点只显示通用链接。选择 1 → 5 可临时指定域名、连接地址、指纹和 ECH 的 DoH 解析器，并导出 Xray JSON。请保管好这些凭据。
+          - 菜单和 TCP 调优提示默认等待 90 秒。XHTTP 使用 XMUX，流控留空。
+          - 核心命令支持 --ech-dns 指定 HTTPS 解析器。Safari 仍需关闭 ECH，真实 SNI 可见。
+          - 已有节点无需重新创建。脚本保留 v2rayn-link 命令，便于已有工具继续使用。
 
           [Cloudflare Tunnel 配置指南](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/XHTTP.md)
 

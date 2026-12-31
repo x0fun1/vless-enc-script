@@ -1,5 +1,12 @@
 # 验证记录
 
+## 2026-12-31 · 0.4.1 发布前验证
+
+- Windows x86_64 上 Rust 常规测试 110 项通过，1 项性能测试默认跳过。格式检查和 Clippy 通过。管理菜单 38 项、TCP 调优 17 项通过。
+- CLI 和网络回归复测通过 31 项，Windows 跳过 1 项 Unix 权限检查。首次在并发替换配置时复现了 0.3.15 记录的 Windows 读取权限错误。本次未修改文件替换逻辑。
+- Xray 26.12.31 经本地模拟边缘节点测试 Chrome、Firefox 和 Safari 的直连、SS、Hysteria 2 共 9 组 XHTTP 链路，均通过乱序上传和并发传输检查。该测试使用本地 ECH 配置，公网 DoH 的可达性取决于客户端网络。
+- 核对了默认 DoH、保存与临时覆盖、关闭 ECH、无效输入拒绝和通用链接与 JSON 的一致性。菜单只显示通用链接，独立的 `v2rayn-link` 命令仍可使用。
+
 ## 2026-12-31 · 0.4.0 发布前验证
 
 本轮使用 Rust 1.100.0 和锁定的依赖。Windows x86_64 release 核心的 SHA-256 为 `9401744a95f284cf36adfaebe84e7095d8979dd7f6aee0484b64b045eceb9659`。本节列出的哈希值用于区分本地测试构建。校验 GitHub Actions 构建的正式版时，请使用 [0.4.0 发布页](https://github.com/x0fun1/vless-enc-script/releases/tag/vless-rust-v0.4.0) 中对应的 `.sha256` 文件。

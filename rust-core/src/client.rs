@@ -10,8 +10,6 @@ use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Value, json};
 use std::net::{IpAddr, Ipv6Addr};
 
-const ECH_DNS: &str = "https://1.1.1.1/dns-query";
-
 fn xhttp_extra() -> Value {
     // Setting any XMUX field clears the upstream rotation defaults. Keep
     // rotation explicit so old connections drain without taking new requests.
@@ -42,6 +40,33 @@ fn valid_domain(name: &str) -> bool {
                 && !part.ends_with('-')
                 && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
         })
+}
+
+// Xray treats '+' as the separator in "domain+resolver". Only accept a
+// plain DoH endpoint: it will be copied into both the URI and the JSON.
+pub(crate) fn valid_ech_dns(value: &str) -> bool {
+    if value.len() > 512
+        || !value.starts_with("https://")
+        || value.contains(['+', '@', '#', '?', '\\'])
+    {
+        return false;
+    }
+    let Ok(uri) = value.parse::<hyper::Uri>() else {
+        return false;
+    };
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    let host = authority.host();
+    let port = &authority.as_str()[host.len()..];
+    if !port.is_empty() && !matches!(authority.port_u16(), Some(1..)) {
+        return false;
+    }
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    host.parse::<IpAddr>().is_ok() || valid_domain(host)
 }
 
 fn encryption(config: &Config) -> Result<String> {
@@ -145,8 +170,8 @@ impl<'a> Client<'a> {
                     "extra": xhttp_extra()
                 }
             });
-            if !http.no_ech {
-                outbound["streamSettings"]["tlsSettings"]["echConfigList"] = json!(ECH_DNS);
+            if let Some(resolver) = http.ech_resolver() {
+                outbound["streamSettings"]["tlsSettings"]["echConfigList"] = json!(resolver);
             }
             return Ok(outbound);
         }
@@ -213,11 +238,10 @@ impl<'a> Client<'a> {
         let fp = config.fingerprint.name();
         if let Some(http) = &config.xhttp {
             let name = self.server_name;
-            let ech = if http.no_ech {
-                String::new()
-            } else {
-                format!("&ech={}", escape(ECH_DNS))
-            };
+            let ech = http
+                .ech_resolver()
+                .map(|resolver| format!("&ech={}", escape(resolver)))
+                .unwrap_or_default();
             return Ok(format!(
                 "{prefix}&security=tls&sni={name}&fp={fp}&alpn=h2{ech}&type=xhttp&mode=packet-up&host={name}&path={}&extra={}#VLESS-XHTTP-{}",
                 escape(&http.path),

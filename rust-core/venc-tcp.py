@@ -24,6 +24,7 @@ PROC = Path('/proc/sys')
 HANDLE = '85ce:'
 MIB = 1 << 20
 RTT = 100
+DEFAULT_INPUT_TIMEOUT = 90
 KEYS = ('net.ipv4.tcp_rmem', 'net.ipv4.tcp_wmem', 'net.core.rmem_max',
         'net.core.wmem_max', 'net.ipv4.tcp_window_scaling', 'net.ipv4.tcp_moderate_rcvbuf',
         'net.ipv4.tcp_sack')
@@ -40,10 +41,10 @@ def run(*args, timeout=15):
 def read(prompt):
     print(prompt, end='', flush=True)
     try:
-        wait = int(os.environ.get('VENC_INPUT_TIMEOUT_SECONDS', '20'))
+        wait = int(os.environ.get('VENC_INPUT_TIMEOUT_SECONDS', DEFAULT_INPUT_TIMEOUT))
     except ValueError:
-        wait = 20
-    deadline = time.monotonic() + (wait if 0 < wait <= 86400 else 20)
+        wait = DEFAULT_INPUT_TIMEOUT
+    deadline = time.monotonic() + (wait if 0 < wait <= 86400 else DEFAULT_INPUT_TIMEOUT)
     # Avoid reading ahead into the parent Bash menu on piped input.
     data = bytearray()
     while len(data) < 64:

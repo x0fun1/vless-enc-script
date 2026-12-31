@@ -78,7 +78,7 @@ def exercise(args, edge, fingerprint, chain, target, tls, udp):
         assert standard == profile["CustomOutboundObj"] == json.loads(core("xray-outbound", *export))
         outbound = standard if chain == "direct" else profile["CustomOutboundObj"]
         stream = outbound["streamSettings"]
-        assert stream["tlsSettings"].get("echConfigList") == ("https://1.1.1.1/dns-query" if ech else None)
+        assert stream["tlsSettings"].get("echConfigList") == ("https://doh.pub/dns-query" if ech else None)
         assert stream["xhttpSettings"]["extra"]["xmux"]["maxConnections"] == 1
         assert stream["xhttpSettings"]["extra"]["xmux"]["hKeepAlivePeriod"] == 15
         assert "multiplex" not in outbound["settings"] and "mux" not in outbound

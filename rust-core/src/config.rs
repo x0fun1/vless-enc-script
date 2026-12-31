@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 pub(crate) const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_RESUMES: usize = 1024;
 pub const DEFAULT_MUX_STREAMS: usize = 128;
+pub const DEFAULT_ECH_DNS: &str = "https://doh.pub/dns-query";
 
 fn read_limited(reader: impl Read) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(Vec::new());
@@ -162,9 +163,18 @@ pub struct Xhttp {
     pub path: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_ech: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ech_dns: Option<String>,
 }
 
 impl Xhttp {
+    pub fn ech_resolver(&self) -> Option<&str> {
+        if self.no_ech {
+            return None;
+        }
+        Some(self.ech_dns.as_deref().unwrap_or(DEFAULT_ECH_DNS))
+    }
+
     fn validate(&self) -> Result<()> {
         let valid_path = self.path.strip_prefix('/').is_some_and(|tail| {
             tail.is_empty()
@@ -212,6 +222,7 @@ impl Config {
         &mut self,
         fingerprint: Option<Fingerprint>,
         ech: Option<bool>,
+        ech_dns: Option<String>,
     ) -> Result<()> {
         if let Some(fp) = fingerprint {
             ensure!(
@@ -220,16 +231,27 @@ impl Config {
             );
             self.fingerprint = fp;
         }
-        if let Some(enabled) = ech {
-            self.xhttp
-                .as_mut()
-                .context("--ech/--no-ech require XHTTP")?
-                .no_ech = !enabled;
+        if ech.is_some() || ech_dns.is_some() {
+            let http = self.xhttp.as_mut().context("ECH options require XHTTP")?;
+            ensure!(
+                ech != Some(false) || ech_dns.is_none(),
+                "--ech-dns conflicts with --no-ech"
+            );
+            http.no_ech = ech == Some(false);
+            if ech_dns.is_some() {
+                http.ech_dns = ech_dns;
+            }
         }
         self.validate_client_options()
     }
 
     fn validate_client_options(&self) -> Result<()> {
+        if let Some(resolver) = self.xhttp.as_ref().and_then(|http| http.ech_dns.as_deref()) {
+            ensure!(
+                crate::client::valid_ech_dns(resolver),
+                "invalid ECH resolver: use https://host/dns-query without credentials, query or fragment"
+            );
+        }
         ensure!(
             self.fingerprint.is_default() || self.reality.is_some() || self.xhttp.is_some(),
             "browser fingerprints require XHTTP or REALITY"

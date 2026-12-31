@@ -258,7 +258,7 @@ class Regression(unittest.TestCase):
             encryption = query.pop("encryption")[0]
             self.assertTrue(encryption.startswith("mlkem768x25519plus.native."))
             self.assertEqual(query, {"security": ["tls"], "sni": [domain], "fp": ["chrome"],
-                                     "alpn": ["h2"], "ech": ["https://1.1.1.1/dns-query"], "host": [domain],
+                                     "alpn": ["h2"], "ech": ["https://doh.pub/dns-query"], "host": [domain],
                                      "type": ["xhttp"], "mode": ["packet-up"], "path": ["/a/b_1/"]})
             original = path.read_bytes()
             config = json.loads(original)
@@ -302,6 +302,41 @@ class Regression(unittest.TestCase):
             self.assertEqual(updated["users"], config["users"])
             self.assertNotEqual(updated["decryption"], config["decryption"])
 
+    def test_xhttp_ech_resolver_is_consistent_across_client_exports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "config.json"
+            def run(command, *args):
+                return subprocess.check_output(
+                    [RUST, command, "--config", path, "--host", "edge.example.com", *args],
+                    text=True, creationflags=CREATE_FLAGS).strip()
+
+            def query(link):
+                return dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(link).query, strict_parsing=True))
+
+            custom_dns = "https://1.1.1.1/dns-query"
+            saved = run("init", "--xhttp", "--ech-dns", custom_dns)
+            original = path.read_bytes()
+            self.assertEqual(json.loads(original)["xhttp"]["ech_dns"], custom_dns)
+            self.assertEqual(query(saved)["ech"], custom_dns)
+            self.assertEqual(run("link"), saved)
+            self.assertNotIn("ech", query(run("link", "--no-ech")))
+            for url in ("https://dns.alidns.com/dns-query", "https://[2001:db8::1]:8443/test",
+                        "https://192.0.2.1:443/dns-query", "https://dns.example.org:8443/endpoint"):
+                with self.subTest(url=url):
+                    args = ("--ech-dns", url)
+                    self.assertEqual(query(run("link", *args)), query(saved) | {"ech": url})
+                    out = json.loads(run("xray-outbound", *args))
+                    self.assertEqual(out["streamSettings"]["tlsSettings"]["echConfigList"], url)
+                    profile = run("v2rayn-link", *args).split("/")[-1]
+                    decoded = json.loads(base64.urlsafe_b64decode(profile + "=" * (-len(profile) % 4)))
+                    self.assertEqual(decoded["CustomOutboundObj"], out)
+            self.assertEqual(original, path.read_bytes())
+            run("configure", "--no-ech")
+            self.assertNotIn("ech", query(run("link")))
+            updated = run("configure", "--ech-dns", "https://dns.example.com/dns-query")
+            self.assertEqual(query(updated), query(saved) | {"ech": "https://dns.example.com/dns-query"})
+            self.assertEqual(run("link"), updated)
+
     def test_xhttp_invalid_options_never_write(self):
         with tempfile.TemporaryDirectory() as directory:
             path = pathlib.Path(directory) / "config.json"
@@ -319,7 +354,8 @@ class Regression(unittest.TestCase):
                           ["--host", "192.0.2.1"], ["--host", "bad..name"], ["--fingerprint", "safari"],
                           ["--ech", "--no-ech"], ["--fingerprint", "unknown"]):
                 reject("init", "--xhttp", *flags)
-            for flags in (["--path", "/test"], ["--fingerprint", "chrome"], ["--no-ech"]):
+            for flags in (["--path", "/test"], ["--fingerprint", "chrome"], ["--no-ech"],
+                          ["--ech-dns", "https://dns.example.org/dns-query"]):
                 reject("init", "--host", "example.com", *flags)
             self.assertFalse(path.exists())
             subprocess.check_output([RUST, "init", "--config", path, "--xhttp"], creationflags=CREATE_FLAGS)
@@ -329,6 +365,17 @@ class Regression(unittest.TestCase):
                 reject("link", "--host", "example.com", *flags)
             reject("configure", "--host", "example.com", "--vision")
             reject("configure", "--host", "example.com", "--fingerprint", "safari", "--ech")
+            resolver = "https://dns.example.com/dns-query"
+            for invalid in ("", "http://example.com", "https://", "dns.example.com", "https://a..b/",
+                            "https://x.example:0/test", "https://x.example:70000/test",
+                            "https://x.example:abc/test", "https://user:secret@example.com/test",
+                            resolver + "#abc", resolver + "?param=1", resolver + "+https://other.test",
+                            resolver + "\r\nx", resolver + " " + resolver, resolver + "a" * 512):
+                reject("configure", "--host", "example.com", "--ech-dns", invalid)
+                reject("link", "--host", "example.com", "--ech-dns", invalid)
+            reject("link", "--host", "example.com", "--no-ech", "--ech-dns", resolver)
+            reject("link", "--host", "example.com", "--ech-dns", resolver, "--ech-dns", resolver)
+            reject("link", "--host", "example.com", "--fingerprint", "safari", "--ech-dns", resolver)
             self.assertEqual(path.read_bytes(), before)
 
     def test_xhttp_http1_origin_session_limits_and_cleanup(self):

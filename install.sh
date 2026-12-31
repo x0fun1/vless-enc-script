@@ -3,13 +3,13 @@ set -Eeuo pipefail
 umask 077
 
 SCRIPT_VERSION="v26.12.31-rust"
-CORE_VERSION="0.4.0"
+CORE_VERSION="0.4.1"
 CORE_REFERENCE="Xray-core v26.12.31"
 BUILD_ROOT=/usr/local/lib/vless-rust-build
 WORK_DIR=''
 usage() {
     cat <<EOF
-VLESS Encryption Rust installer ${SCRIPT_VERSION}
+VLESS Encryption Rust installer ${SCRIPT_VERSION} (vless-rust ${CORE_VERSION})
 
 Usage: sudo bash install.sh [options]
   --port PORT       Default port for this menu session (otherwise random 10000-60000)

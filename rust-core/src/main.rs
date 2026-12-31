@@ -697,14 +697,16 @@ Commands
 XHTTP packet-up defaults to a random loopback HTTP port behind a tunnel.
 Set the client address, TLS SNI and HTTP Host to the published domain, port 443.
 Browser presets for XHTTP and REALITY are chrome (default), firefox and safari.
-XHTTP defaults to ECH. Use --ech or --no-ech for init, configure and client exports.
+XHTTP defaults to ECH. Use --ech, --ech-dns HTTPS_URL or --no-ech for init,
+configure and client exports. The default DoH endpoint is {}.
 Safari on Xray 26.12.31 requires --no-ech (visible SNI).
 All nodes use ML-KEM-768 authentication with the ML-KEM-768 + X25519 hybrid exchange.
 Experimental REALITY + XTLS Vision over direct TCP supports optional ML-DSA-65 proof.
 Default REALITY SNI/target: www.nvidia.com / www.nvidia.com:443.
 Target-derived shaping is limited and not full fingerprint replication.
 Configuration contains private keys. Keep them private.",
-            env!("CARGO_PKG_VERSION")
+            env!("CARGO_PKG_VERSION"),
+            config::DEFAULT_ECH_DNS
         );
         return Ok(());
     }
@@ -737,6 +739,7 @@ Configuration contains private keys. Keep them private.",
     let mut edge_port = None;
     let mut fingerprint = None;
     let mut ech = None;
+    let mut ech_dns = None;
     let mut vision_setting = None;
     let mut mldsa65_setting = None;
     let mut mldsa65 = false;
@@ -833,6 +836,10 @@ Configuration contains private keys. Keep them private.",
                 edge_port = Some(value.parse::<u16>().context("invalid edge port")?);
             }
             ("init", "--path") => xhttp_path = Some(value.clone()),
+            ("init" | "configure" | "link" | "v2rayn-link" | "xray-outbound", "--ech-dns") => {
+                ensure!(ech_dns.is_none(), "duplicate --ech-dns");
+                ech_dns = Some(value.clone());
+            }
             ("init" | "configure" | "link" | "v2rayn-link" | "xray-outbound", "--fingerprint") => {
                 fingerprint = Some(match value.as_str() {
                     "chrome" => Fingerprint::Chrome,
@@ -890,6 +897,7 @@ Configuration contains private keys. Keep them private.",
                 xhttp: use_xhttp.then(|| config::Xhttp {
                     path: xhttp_path.unwrap_or_else(|| format!("/{}", Uuid::new_v4().simple())),
                     no_ech: false,
+                    ech_dns: None,
                 }),
                 fingerprint: Fingerprint::default(),
                 reality: if use_reality {
@@ -911,7 +919,7 @@ Configuration contains private keys. Keep them private.",
                 limits: Limits::default(),
                 log_connections: false,
             };
-            config.set_client_options(fingerprint, ech)?;
+            config.set_client_options(fingerprint, ech, ech_dns)?;
             config.validate()?;
             let link = Client::new(&config, host, server_name.as_deref(), None)?.subscription()?;
             write_new_config(path, &config)?;
@@ -919,7 +927,7 @@ Configuration contains private keys. Keep them private.",
         }
         "link" | "xray-outbound" | "v2rayn-link" => {
             let mut config = Config::load(Path::new(path.context("--config required")?))?;
-            config.set_client_options(fingerprint, ech)?;
+            config.set_client_options(fingerprint, ech, ech_dns)?;
             let client = Client::new(
                 &config,
                 host.context("--host required")?,
@@ -963,7 +971,7 @@ Configuration contains private keys. Keep them private.",
             if let Some(enabled) = vision_setting {
                 config.vision = enabled;
             }
-            config.set_client_options(fingerprint, ech)?;
+            config.set_client_options(fingerprint, ech, ech_dns)?;
             if let Some(enabled) = mldsa65_setting {
                 let reality = config
                     .reality

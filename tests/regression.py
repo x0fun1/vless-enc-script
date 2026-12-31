@@ -1,5 +1,4 @@
 """Deployment/menu regressions; fake services operate only in a temp directory."""
-import base64
 import json
 import os
 import pathlib
@@ -308,6 +307,8 @@ class ManagerTests(unittest.TestCase):
         result.stdout = result.stdout.decode("utf-8")
         result.stderr = result.stderr.decode("utf-8")
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("v2rayn://", result.stdout.lower())
+        self.assertNotIn("专用链接", result.stdout)
         return result
 
     def configs(self):
@@ -335,11 +336,11 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.configs(), {})
         self.assertFalse(self.calls())
 
-    def test_create_and_show_both_links_without_rewriting_nodes(self):
+    def test_create_and_show_only_universal_links_without_rewriting_nodes(self):
         for port in (18443, 18444):
             output = self.run_menu(f"1\n1\n1\n{port}\n0\n").stdout
             self.assertEqual(output.count("vless://"), 1)
-            self.assertEqual(output.count("v2rayn://outbound/"), 1)
+            self.assertIn("通用节点链接", output)
         before = self.configs()
         first_read = len(self.calls())
         ids = [json.loads(before[name])["users"][0] for name in sorted(before)]
@@ -347,7 +348,6 @@ class ManagerTests(unittest.TestCase):
         for selection, expected in (("1", ids[:1]), ("2", ids[1:]), ("", ids), ("0", [])):
             output = self.run_menu(f"1\n2\n{selection}\n0\n").stdout
             self.assertEqual(re.findall(r"^vless://([^@]+)@", output, re.M), expected)
-            self.assertEqual(re.findall(r"^v2rayn://outbound/(\S+)", output, re.M), expected)
         self.assertEqual(before, self.configs())
         self.assertTrue(all(c[0] == "is-active" for c in self.calls()[first_read:]))
 
@@ -441,6 +441,18 @@ class ManagerTests(unittest.TestCase):
                 after = json.loads((self.root / "fake-state.json").read_text())
                 self.assertEqual({service: after[service] for service in services}, state)
                 self.assertEqual(self.configs(), before)
+
+    def test_menu_read_timeout_default_invalid_and_override(self):
+        # Trace only the empty test menu. No real credentials or 90-second wait.
+        for value, expected in ((None, 90), ("", 90), ("0", 90), ("bad", 90), ("12", 12)):
+            with self.subTest(value=value):
+                env = self.env.copy()
+                env.pop("VENC_INPUT_TIMEOUT_SECONDS", None)
+                if value is not None:
+                    env["VENC_INPUT_TIMEOUT_SECONDS"] = value
+                result = subprocess.run([BASH, "-x", str(MANAGER)], input=b"0\n",
+                                        capture_output=True, timeout=10, env=env, check=True)
+                self.assertIn(f"read -r -t {expected} -p ".encode(), result.stderr)
 
     def test_idle_prompt_exits_manager_and_releases_session(self):
         update = self.write_update_installer()
@@ -566,6 +578,8 @@ class ManagerTests(unittest.TestCase):
         self.assertIn("http://127.0.0.1:20001", result.stdout)
         self.assertIn("@change-me.invalid:443?", result.stdout)
         self.assertIn("fp=chrome&ech=", result.stdout)
+        self.assertIn("流控（flow）留空", result.stdout)
+        self.assertNotIn("flow=xtls-rprx-vision", result.stdout)
         self.assertNotIn("请放行 20001", result.stdout)
         self.assertNotIn("203.0.113.23", result.stdout)
         self.assertFalse((self.nodes.parent / "public-host").exists())
@@ -616,17 +630,41 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual((url.hostname, url.port), ("192.0.2.32", 443))
         q = dict(urllib.parse.parse_qsl(url.query))
         self.assertEqual(q["fp"], "firefox")
+        self.assertEqual(q["ech"], "https://doh.pub/dns-query")
         self.assertEqual(q["sni"], "edge.example.com")
         self.assertEqual(q["path"], cfg["xhttp"]["path"])
         self.assertEqual(q["host"], q["sni"])
-        encoded = next(line for line in lines if line.startswith("v2rayn://outbound/")).split("/")[-1]
-        item = json.loads(base64.urlsafe_b64decode(encoded + "=" * (-len(encoded) % 4)))["CustomOutboundObj"]
+        self.assertEqual(export.stdout.count("vless://"), 1)
+        item, _ = json.JSONDecoder().raw_decode(export.stdout[export.stdout.index("\n{") + 1:])
         self.assertEqual(item["settings"]["encryption"], q["encryption"])
         stream = item["streamSettings"]
         self.assertEqual(stream["tlsSettings"]["echConfigList"], q["ech"])
         self.assertEqual(stream["xhttpSettings"]["extra"], json.loads(q["extra"]))
+        self.assertNotIn("flow", item["settings"])
+        self.assertNotIn("mux", item)
         self.assertNotIn(cfg["decryption"].split(".")[-1], export.stdout)
+        for option, resolver in (("4\n1", "https://doh.pub/dns-query"),
+                                 ("4\n2", "https://1.1.1.1/dns-query"),
+                                 ("5\n3", "https://dns.alidns.com/dns-query"),
+                                 ("4\nhttps://resolver.example:8443/dns-query", "https://resolver.example:8443/dns-query")):
+            with self.subTest(option=option):
+                custom = self.run_menu(f"1\n5\n1\nedge.example.com\n192.0.2.32\n{option}\n0\n").stdout
+                uri, = [line for line in custom.splitlines() if line.startswith("vless://")]
+                query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(uri).query))
+                self.assertEqual(query["ech"], resolver)
+                self.assertEqual(query["fp"], "chrome" if option.startswith("4") else "firefox")
+                for key in ("path", "host", "sni", "encryption", "extra", "mode"):
+                    self.assertEqual(query[key], q[key])
+                outbound, _ = json.JSONDecoder().raw_decode(custom[custom.index("\n{") + 1:])
+                self.assertEqual(outbound["streamSettings"]["tlsSettings"]["echConfigList"], resolver)
+                self.assertNotIn(cfg["decryption"].split(".")[-1], custom)
+        rejected = self.run_menu("1\n5\n1\nedge.example.com\n\n4\nhttp://resolver.example/dns-query\n0\n")
+        self.assertIn("无效的 DoH", rejected.stderr)
+        self.assertNotIn("vless://", rejected.stdout)
         self.assertEqual(saved, self.configs())
+        stored = next(self.nodes.glob("node-*/link.txt")).read_text().strip()
+        self.assertIn(stored, created.stdout)
+        self.assertIn(stored, self.run_menu("1\n2\n1\n0\n").stdout)
 
     def test_start_failure_removes_only_new_node(self):
         self.run_menu("1\n1\n1\n18443\n0\n")

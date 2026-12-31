@@ -75,6 +75,16 @@ class Tuning(unittest.TestCase):
         with patch.object(t, 'read', side_effect=answers):
             t.main('menu')
 
+    def test_read_timeout_default_invalid_and_override(self):
+        for value, expected in ((None, 90), ('', 90), ('0', 90), ('bad', 90), ('86401', 90), ('12', 12)):
+            env = {} if value is None else {'VENC_INPUT_TIMEOUT_SECONDS': value}
+            with self.subTest(value=value), patch.dict(t.os.environ, env, clear=True), \
+                    patch.object(t.time, 'monotonic', return_value=123), \
+                    patch.object(t.select, 'select', return_value=([], [], [])) as wait:
+                with self.assertRaises(EOFError):
+                    t.read('test')
+                wait.assert_called_once_with([t.sys.stdin], [], [], expected)
+
     def test_bdp_and_cap(self):
         s = t.calculate([10**9]*2, 512*t.MIB, BASE)
         self.assertIn('10,625,000', self.output.getvalue())

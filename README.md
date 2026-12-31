@@ -1,16 +1,16 @@
 # VLESS Encryption Rust
 
-独立 Rust 核心，支持 VLESS Encryption、TCP、UDP、Mux、XUDP 和 XHTTP packet-up。服务端不依赖 Go Xray。客户端须支持 `encryption` 参数。当前源码版本为 **0.4.0**，跟进 [Xray-core v26.12.31](https://github.com/XTLS/Xray-core/releases/tag/v26.12.31)。
+独立 Rust 核心，支持 VLESS Encryption、TCP、UDP、Mux、XUDP 和 XHTTP packet-up。服务端不依赖 Go Xray。客户端须支持 `encryption` 参数。当前源码版本为 **0.4.1**，跟进 [Xray-core v26.12.31](https://github.com/XTLS/Xray-core/releases/tag/v26.12.31)。
 
 | 菜单类型 | 节点 | 客户端复用 |
 | --- | --- | --- |
-| 1 | VLESS + ENC | 专用链接默认 128 路 Xray Mux |
+| 1 | VLESS + ENC | 通用链接在客户端开启 Mux，导出的 Xray JSON 默认 128 路 |
 | 2 | VLESS + ENC + REALITY + Vision，可选 ML-DSA-65 | 同类型 1 |
 | 3 | [VLESS + ENC + XHTTP packet-up，经 Cloudflare Tunnel 回源](docs/XHTTP.md) | HTTP/2 XMUX，默认 `maxConnections=1` |
 
-**新增 XHTTP**。运行 `sudo venc` 选择 **1 → 1 → 3**，端口回车随机。将 Cloudflare Tunnel 的已发布域名指向菜单给出的 `http://127.0.0.1:随机端口`。客户端使用域名和 443，域名可先留空，之后用 **1 → 5** 补填。默认 Chrome + ECH，也可选 Firefox + ECH。Xray 26.12.31 的 Safari 预设需要关闭 ECH，SNI 可见。详见[配置步骤和故障排查](docs/XHTTP.md)。
+**新增 XHTTP**。运行 `sudo venc` 选择 **1 → 1 → 3**，端口回车随机。将 Cloudflare Tunnel 的已发布域名指向菜单给出的 `http://127.0.0.1:随机端口`。客户端使用域名和 443，域名可先留空，之后用 **1 → 5** 补填。默认 Chrome + ECH，解析器为 `https://doh.pub/dns-query`，也可选 Firefox + ECH。Xray 26.12.31 的 Safari 预设需要关闭 ECH，SNI 可见。详见[配置步骤和故障排查](docs/XHTTP.md)。
 
-**链式代理**。TCP Mux 增加空闲保活、阻塞子流隔离、结束帧与编号复用保护。通用链接和专用链接共用这些服务端处理。已有节点无需重建。升级会重启运行中的节点，建议避开长时间传输。性能对照见[服务端优化验证](docs/SERVER_PERFORMANCE.md)。
+**链式代理**。TCP Mux 增加空闲保活、阻塞子流隔离、结束帧与编号复用保护。通用链接和自定义出站共用这些服务端处理。已有节点无需重建。升级会重启运行中的节点，建议避开长时间传输。性能对照见[服务端优化验证](docs/SERVER_PERFORMANCE.md)。
 
 REALITY 和 XTLS Vision 属于实验功能。已测目标的部分初始 TLS 记录可匹配，ML-DSA-65 大证书可能影响长度。互通结果不保证完整指纹等价或抗探测能力。
 
@@ -26,21 +26,23 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 
 脚本下载对应架构的预编译核心和同版本部署包，校验 SHA-256，安装核心、服务模板、`venc` 和 IPv4 设置脚本，随后进入菜单。**安装本身不生成节点、UUID、密钥或客户端链接。** 服务器不需要 Rust/Cargo，不进行编译。
 
-从 0.3.19 升级时，运行 `sudo venc`，选择 **3 → 1**，核对版本后输入 **1**。升级会短暂重启运行中的节点，停用的节点保持停用。原有节点无需重新创建。安装后用 `vless-rust version` 检查版本，用 **1 → 1 → 3** 新建 XHTTP 节点。
+从 0.4.0 或 0.3.19 升级时，运行 `sudo venc`，选择 **3 → 1**，核对版本后输入 **1**。升级会短暂重启运行中的节点，停用的节点保持停用。原有节点无需重新创建。安装后用 `vless-rust version` 检查版本，用 **1 → 1 → 3** 新建 XHTTP 节点。
+
+**0.4.0 的 XHTTP 用户**请在升级后用 **1 → 2** 重新导入通用链接。若原先自定义了 CDN 地址，可用 **1 → 5** 重新指定，或只把客户端 ECH 改成 `https://doh.pub/dns-query`。升级不会修改已有客户端配置和创建时保存的 `link.txt`，关闭 ECH 的节点仍保持关闭。
 
 ```text
-VLESS+ENC 多节点管理 v0.4.0
+VLESS+ENC 多节点管理 v0.4.1
 1. 节点管理
 2. 服务与日志
 3. 系统维护
 0. 退出
 ```
 
-先输入分类编号，再输入操作编号，每次按回车提交。子菜单按 `0` 返回，主菜单按 `0` 退出。TCP 调优按回车继续，输入 `n` 或 `N` 后回车取消。其余确认提示按 `1` 执行，按 `0` 或回车取消。主菜单仍可用 `10` 直接检查更新。
+先输入分类编号，再输入操作编号，每次按回车提交。每次提示默认等待 **90 秒**，可通过 `VENC_INPUT_TIMEOUT_SECONDS` 调整。超时会退出菜单并释放管理锁，运行中的节点不受影响。子菜单按 `0` 返回，主菜单按 `0` 退出。TCP 调优按回车继续，输入 `n` 或 `N` 后回车取消。其余确认提示按 `1` 执行，按 `0` 或回车取消。主菜单仍可用 `10` 直接检查更新。
 
 | 主菜单 | 子菜单 |
 | --- | --- |
-| 1 节点管理 | 1 创建，2 查看信息和链接，3 删除指定节点，4 导出 Xray 出站，5 自定义客户端域名和指纹并导出 |
+| 1 节点管理 | 1 创建，2 查看信息和链接，3 删除指定节点，4 导出 Xray 出站，5 自定义客户端域名、指纹和 ECH 解析器并导出 |
 | 2 服务与日志 | 1 状态，2 日志，3 启动，4 停止，5 重启全部运行中的节点 |
 | 3 系统维护 | 1 更新并迁移旧节点，2 设置 IPv4 优先，3 TCP 测速与调优，4 卸载核心和全部节点 |
 
@@ -48,16 +50,12 @@ VLESS+ENC 多节点管理 v0.4.0
 
 ### 在 v2rayN 中使用 Xray Mux
 
-升级后运行 `sudo venc`，选择 **1 → 2** 并输入节点编号，或直接回车查看全部节点。创建新节点后也会显示以下两条链接。
+创建节点或选择 **1 → 2** 查看时，每个节点仅显示一条 `vless://` 通用链接。在 v2rayN 主窗口按 **Ctrl + V** 导入。要查看全部节点，在节点编号处直接回车。链接和出站 JSON 均含凭据，请勿公开。
 
-| 分享链接 | 使用方法 |
-| --- | --- |
-| 通用链接 `vless://` | 类型 1、2 按需在客户端开启 Mux。类型 3 需客户端保留 `mode`、`path`、`host`、`extra` 及 TLS 参数。 |
-| v2rayN 专用链接 `v2rayn://outbound/` | 复制整条链接，在 v2rayN 主窗口按 **Ctrl + V** 导入。类型 1、2 默认每条 Mux 连接最多 128 路。类型 3 仅使用 XMUX。 |
+- **普通 TCP 和 REALITY** 可按需在客户端开启 Mux。选择 **1 → 4** 可导出 Xray 出站 JSON，保存为私密文件后在 v2rayN 添加自定义出站。JSON 兼容新旧 Xray 的复用字段，详见[链式代理互通检查](rust-core/README.md#不同前置协议与-vless--enc-落地)。
+- **XHTTP packet-up** 的流控 `flow` 留空，使用 XMUX，不开启 Vision 或 TCP Mux。请保留 `mode`、`path`、`host`、`extra` 和 TLS 参数。遇到 `Failed to query ECH DNS record` 时，检查客户端到 DoH 服务的连接。可在 **1 → 5** 选择指纹 4 或 5，临时换用可信且可达的 [ECH 解析器](docs/XHTTP.md#3-导入客户端)。
 
-使用链式代理时，把新出站放到原来的落地位置，保留 SS 等前置节点。单独启用这个出站会直接连接落地。更新服务端不会自动替换客户端已保存的出站。两条链接均含登录凭据，请勿公开。
-
-两种链接已用 v2rayN 7.25.6 的解析器验证。类型 1、2 的专用出站同时包含 Xray 26.12.31 / 26.12.22 使用的 `settings.multiplex` 和 26.11.9 使用的 `mux`。新版内核提示忽略旧字段属预期行为。如果客户端无法识别专用链接，可在 **1 → 4** 导出 JSON，保存为私密文件后在 v2rayN 选择“添加自定义出站”并指定 Xray。**1 → 5** 可临时切换 REALITY 指纹，或为 XHTTP 设置已发布域名、连接地址和指纹。详见[链式代理互通检查](rust-core/README.md#不同前置协议与-vless--enc-落地)。
+使用链式代理时，把新出站放到原来的落地位置，保留 SS 等前置节点。单独启用这个出站会直接连接落地。更新服务端不会自动替换客户端已保存的出站。
 
 ### SS 中转与 VLESS 多路复用
 
@@ -117,7 +115,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main
 
 - `config.json`：私钥配置，`root:vless-rust`、`0640`。
 - `public-host`：该节点的公网地址，`0600`。
-- `link.txt`：该节点的通用分享链接，`0600`。v2rayN 专用链接在查看时生成。
+- `link.txt` 保存该节点的通用分享链接，权限为 `0600`。临时导出不改写此文件。
 
 菜单 **1 → 2** 可查看指定节点，回车查看全部；链接从当前配置重新生成，不依赖历史终端输出。菜单 **2 → 5** 会重启所有当前运行中的节点核心，确认后才执行，已停止的节点保持停止状态。**3 → 4** 确认后卸载全部节点，并恢复本脚本托管的 TCP 和 IPv4 设置。
 
