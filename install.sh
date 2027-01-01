@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Compatibility bootstrap for the existing one-line command and 0.4.x menu.
 set -euo pipefail
-CORE_VERSION="0.5.0"
+CORE_VERSION="0.5.1"
 case "$(uname -m)" in
     x86_64) name=venc-linux-amd64 ;;
     aarch64|arm64) name=venc-linux-arm64 ;;

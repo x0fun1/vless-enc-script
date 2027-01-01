@@ -73,14 +73,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
-          Venc 改用 Go 管理 Linux 节点，协议由官方 Xray-core 处理。支持 amd64 和 arm64，服务器无需安装编译器。
+          Venc v0.5.1 优化了节点地址和菜单操作。支持 Linux amd64 和 arm64。
 
           ```bash
           bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main/install.sh)
           ```
 
-          - 安装后输入 `venc` 或 `VENC` 打开菜单。确认按回车，取消输入 N 或 n。默认空闲 90 秒退出。
-          - 保留 VLESS + ENC、REALITY、XHTTP + CDN + ECH，新增直连 XHTTP + ENC。移除 TCP 调优功能。
+          - 新建节点时，地址回车使用服务器本机 IPv4。优先使用公网 IPv4，仅有内网 IPv4 时会提示。无可用 IPv4 时请手动填写。
+          - CDN 模式可先创建回源节点。使用前请填写 CDN 连接地址及发布域名（SNI、Host）。
+          - 输入 `venc` 或 `VENC` 打开菜单。每行一个选项，输入错误可原处重试。回车确认，N 或 n 取消，0 返回或退出。
+          - 从 v0.5.0 可直接重新运行安装命令或选择 **3 → 3** 更新，已有托管节点无需迁移。
           - 从 0.4.x 升级前请备份节点。安装后原服务继续运行，选择 **3 → 4** 逐个迁移。切换会短暂中断连接。
           - 选择 **3 → 1** 单独更新 Xray，**3 → 3** 更新管理工具。
           NOTES
@@ -93,9 +95,25 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
+        scenario: [fresh, upgrade]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
+      - name: Create a running v0.5.0 node before upgrade
+        if: matrix.scenario == 'upgrade'
+        shell: bash
+        run: |
+          umask 077
+          old="$RUNNER_TEMP/old.sh"
+          curl -fsSL --retry 3 --retry-all-errors "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/f4fb1a5d44b3c5208afefc0d5e7383562221ef28/install.sh" -o "$old"
+          echo "f3f9bd929bc834b6bda05e4c6a90c1058c413b4103ca229617cb6054059f0bec  $old" | sha256sum -c -
+          sudo bash "$old" --no-menu
+          test "$(venc version)" = "venc 0.5.0"
+          printf '1\n1\n3\n\nedge.example.com\n1\n\n\n0\n' | sudo VENC > "$RUNNER_TEMP/old-menu.log"
+          sudo venc check | grep '1 个节点校验通过'
+          sudo bash -c 'sha256sum /etc/venc/nodes/node-*/{config.json,node.json,link.txt} /usr/local/lib/venc/xray' > "$RUNNER_TEMP/before.sha256"
+          sudo systemctl show 'venc@*.service' -p MainPID --value > "$RUNNER_TEMP/before.pid"
+          grep -Eq '^[1-9][0-9]*$' "$RUNNER_TEMP/before.pid"
       - name: Verify public release installation and shortcuts
         shell: bash
         run: |
@@ -105,7 +123,15 @@ jobs:
           printf '0\n' | sudo bash "$launcher"
           test "$(venc version)" = "venc ${GITHUB_REF_NAME#venc-v}"
           test "$(VENC version)" = "$(venc version)"
-          printf '1\n1\n3\n\nedge.example.com\n1\n\n\n0\n' | sudo VENC > "$RUNNER_TEMP/menu.log"
+          if [[ "${{ matrix.scenario }}" == upgrade ]]; then
+            sudo sha256sum --status -c "$RUNNER_TEMP/before.sha256"
+            sudo systemctl show 'venc@*.service' -p MainPID --value | diff - "$RUNNER_TEMP/before.pid"
+            printf '1\n2\n\n0\n' | sudo VENC > "$RUNNER_TEMP/menu.log"
+            grep -q '@edge.example.com:443?' "$RUNNER_TEMP/menu.log"
+          else
+            printf '1\n1\n3\n\n\n1\n\n\n0\n' | sudo VENC > "$RUNNER_TEMP/menu.log"
+            grep -Eq '@([0-9]{1,3}\.){3}[0-9]{1,3}:443\?' "$RUNNER_TEMP/menu.log"
+          fi
           grep -q 'type=xhttp' "$RUNNER_TEMP/menu.log"
           sudo venc check | grep '1 个节点校验通过'
           sudo systemctl is-active --quiet 'venc@*.service'

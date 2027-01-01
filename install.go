@@ -19,7 +19,7 @@ import (
 
 const repository = "x0fun1/vless-enc-script"
 const upstream = "XTLS/Xray-core"
-const version = "0.5.0"
+const version = "0.5.1"
 
 const shortcut = "/usr/local/bin/VENC"
 

@@ -195,6 +195,11 @@ func validDNS(s string) bool {
 	}
 	return true
 }
+func validTarget(target string) bool {
+	h, p, err := net.SplitHostPort(target)
+	v, pe := strconv.Atoi(p)
+	return err == nil && pe == nil && v > 0 && v <= 65535 && host(h)
+}
 func (n Node) validate() error {
 	if n.Mode < tcp || n.Mode > direct || n.Port < 1 || n.Port > 65535 || !host(n.Address) || net.ParseIP(n.Listen) == nil {
 		return errors.New("节点类型、地址或端口无效")
@@ -209,7 +214,8 @@ func (n Node) validate() error {
 		return errors.New("XHTTP 路径或流控无效")
 	}
 	if n.Mode == cdn || n.Mode == reality {
-		if !domain(n.SNI) || (n.Fingerprint != "chrome" && n.Fingerprint != "firefox" && n.Fingerprint != "safari") {
+		pendingDomain := n.Mode == cdn && n.SNI == "" && net.ParseIP(n.Address) != nil
+		if (!domain(n.SNI) && !pendingDomain) || (n.Fingerprint != "chrome" && n.Fingerprint != "firefox" && n.Fingerprint != "safari") {
 			return errors.New("域名或指纹无效")
 		}
 	}
@@ -220,9 +226,7 @@ func (n Node) validate() error {
 		return errors.New("ECH 仅支持 CDN 的 Chrome / Firefox 和合法 HTTPS 解析器")
 	}
 	if n.Mode == reality {
-		h, p, e := net.SplitHostPort(n.Target)
-		v, pe := strconv.Atoi(p)
-		if e != nil || pe != nil || v < 1 || v > 65535 || !host(h) || !realityPair(n.Private, n.Public) || n.ShortID == "" || (n.Seed == "") != (n.Verify == "") {
+		if !validTarget(n.Target) || !realityPair(n.Private, n.Public) || n.ShortID == "" || (n.Seed == "") != (n.Verify == "") {
 			return errors.New("REALITY 目标或密钥无效")
 		}
 	}
@@ -278,11 +282,14 @@ func (n Node) export() (string, object) {
 			settings["port"] = 443
 			q.Set("security", "tls")
 			q.Set("fp", n.Fingerprint)
-			q.Set("sni", n.SNI)
-			q.Set("host", n.SNI)
 			q.Set("alpn", "h2")
-			x["host"] = n.SNI
-			tls := object{"serverName": n.SNI, "fingerprint": n.Fingerprint, "alpn": []string{"h2"}}
+			tls := object{"fingerprint": n.Fingerprint, "alpn": []string{"h2"}}
+			if n.SNI != "" {
+				q.Set("sni", n.SNI)
+				q.Set("host", n.SNI)
+				x["host"] = n.SNI
+				tls["serverName"] = n.SNI
+			}
 			if n.DNS != "" {
 				tls["echConfigList"] = n.DNS
 				q.Set("ech", n.DNS)
