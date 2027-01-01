@@ -1,4 +1,5 @@
 .build/
-rust-core/target/
-__pycache__/
-*.pyc
+venc
+venc.exe
+dist/
+*.test

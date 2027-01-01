@@ -1,0 +1,111 @@
+name: Venc Go
+on:
+  push:
+    branches: [main]
+    tags: ['venc-v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+            upstream: 64
+            hash: 0bbcb82064445b3bac014f36769a5edb0450572648663980b37348c4ecd2b6dd
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            upstream: arm64-v8a
+            hash: 4ec39fc76592cc756f213157852600e2b973721367f84cae63015ddffa8b3b03
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Test with official Xray
+        run: |
+          test "$(go env GOARCH)" = "${{ matrix.arch }}"
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          bash -n install.sh
+          curl -fsSL --retry 3 --retry-all-errors https://github.com/XTLS/Xray-core/releases/download/v26.12.31/Xray-linux-${{ matrix.upstream }}.zip -o "$RUNNER_TEMP/x.zip"
+          echo "${{ matrix.hash }}  $RUNNER_TEMP/x.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/x.zip" xray -d "$RUNNER_TEMP"
+          chmod +x "$RUNNER_TEMP/xray"
+          XRAY_BIN="$RUNNER_TEMP/xray" go test -race -count=1 ./...
+      - name: Build management tool
+        run: |
+          mkdir dist
+          name=dist/venc-linux-${{ matrix.arch }}
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$name" .
+          version=$("$name" version | cut -d' ' -f2)
+          grep -Fx "CORE_VERSION=\"$version\"" install.sh
+          if [[ $GITHUB_REF == refs/tags/* ]]; then test "$GITHUB_REF_NAME" = "venc-v$version"; fi
+          sha256sum "$name" | cut -d' ' -f1 > "$name.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: venc-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/venc-v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish Go manager only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          Venc 改用 Go 管理 Linux 节点，协议由官方 Xray-core 处理。支持 amd64 和 arm64，服务器无需安装编译器。
+
+          ```bash
+          bash <(curl -fsSL https://raw.githubusercontent.com/x0fun1/vless-enc-script/main/install.sh)
+          ```
+
+          - 安装后输入 `venc` 或 `VENC` 打开菜单。确认按回车，取消输入 N 或 n。默认空闲 90 秒退出。
+          - 保留 VLESS + ENC、REALITY、XHTTP + CDN + ECH，新增直连 XHTTP + ENC。移除 TCP 调优功能。
+          - 从 0.4.x 升级前请备份节点。安装后原服务继续运行，选择 **3 → 4** 逐个迁移。切换会短暂中断连接。
+          - 选择 **3 → 1** 单独更新 Xray，**3 → 3** 更新管理工具。
+          NOTES
+          printf '\n[源码与安装说明](https://github.com/%s/tree/%s)\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA" >> "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --repo "$GITHUB_REPOSITORY" \
+            --title "Venc ${GITHUB_REF_NAME#venc-}" --notes-file "$RUNNER_TEMP/notes.md" --latest
+  install:
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: Verify public release installation and shortcuts
+        shell: bash
+        run: |
+          umask 077
+          launcher="$RUNNER_TEMP/install.sh"
+          curl -fsSL --retry 3 --retry-all-errors "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/install.sh" -o "$launcher"
+          printf '0\n' | sudo bash "$launcher"
+          test "$(venc version)" = "venc ${GITHUB_REF_NAME#venc-v}"
+          test "$(VENC version)" = "$(venc version)"
+          printf '1\n1\n3\n\nedge.example.com\n1\n\n\n0\n' | sudo VENC > "$RUNNER_TEMP/menu.log"
+          grep -q 'type=xhttp' "$RUNNER_TEMP/menu.log"
+          sudo venc check | grep '1 个节点校验通过'
+          sudo systemctl is-active --quiet 'venc@*.service'
